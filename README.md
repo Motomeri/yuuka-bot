@@ -20,8 +20,9 @@
 - `YuukaPluginClassLoader` 拒绝 `core.*` / `host.*` / `org.springframework.boot.*`，共享契约、Kotlin、Spring、Jackson、PF4J 与 Slf4j 白名单严格父优先。
 - 每插件一个 `AnnotationConfigApplicationContext`，parent 为只读 `MultiParentApplicationContext`：直接依赖声明顺序优先于宿主，支持按类型/名称、`@Qualifier`、`ObjectProvider` 与传递依赖 Bean 可见性。
 - 生命周期全部由 `PluginLifecycleCoordinator` 单写者串行执行：启动自动加载全部合法插件；`load` 递归加载必需依赖；`unload` 逆拓扑卸载必需/可选依赖方子树；`reload` 重读 JAR、重建类加载器与子容器；不可卸载插件及其依赖方被拒绝。
-- 插件作用域服务：事件总线（全局与私有配置事件隔离）、调度器（命名虚拟线程、同键串行、周期任务）、函数式 Web 路由（统一前缀、TCCL、在途计数、公开白名单）、SPI 收集与 Codec 动态注册。
-- 配置：类型化快照严格绑定、JSON 原文只读视图、深冻结、JSON Pointer diff、全有或全无的全量重载、仅向变化插件私有广播；配置写回使用临时文件 + 原子移动。
+- 插件作用域服务：事件总线（全局与私有配置事件隔离，订阅随作用域自动注销）、调度器（命名虚拟线程、同键串行、周期任务；准入与在途计数原子化）、函数式 Web 路由（统一前缀、TCCL、匹配即占名、明确拒绝异步响应、公开白名单）、SPI 收集与 Codec 动态注册。
+- 适配器编排：`AdapterSupervisor` 在不可卸载插件启动时收集 `AdapterProvider`，经受信 `AdapterOwner`/`BotConnectionFactory` 创建并启动 `BotAdapter`；`start` 在命名虚拟线程中执行并默认有 30 秒有界等待，超时按启动失败清理。启动失败、停止、重载与关闭均关闭适配器与连接并调用 `BotRegistry.releasePlugin` 释放 BotId 租约。宿主仍不包含任何真实适配器实现。
+- 配置：类型化快照严格绑定、**始终提供**原始只读 `ConfigView`（缺失文件为空对象）、深冻结（拒绝数组/原子数值等可变或不可透明证明不可变的值）、JSON Pointer diff、全有或全无的全量重载、仅向变化插件私有广播；`value` 与 `revision` 合并为单一不可变快照一次发布。配置写回使用临时文件 + 原子移动。
 - 卸载后 +5s / +30s 检查弱引用类加载器、调度器终止状态与 TCCL 指向旧加载器的平台线程；发现可归因残留时写 `PLUGIN LEAK WARNING` 并追加到 `PluginView.leakWarnings`。
 
 ## 网络端点
@@ -38,19 +39,21 @@
 | PUT | `/api/v1/config/plugins/{id}` | Bearer 或会话 | 校验并原子写入，不广播 |
 | POST | `/api/v1/config/reload` | Bearer 或会话 | 全量重载配置 |
 | POST | `/api/v1/shutdown` | Bearer 或会话 | 返回 202 后异步优雅关闭 |
-| POST | `/console/login`、`/console/logout` | 登录提交公开 | 内存会话与 CSRF Cookie，供管理 API / 插件路由使用 |
+| POST | `/console/login`、`/console/logout` | 登录提交公开 | 内存会话与 CSRF Cookie，供管理 API / 插件路由使用；`console.enabled=false` 时全部 `/console/**` 返回 404 `CONSOLE_DISABLED` |
 | ANY | `/plugin-web/{pluginId}{web.basePath}/**` | 会话或 Bearer，`publicPaths` 除外 | 插件独立函数式路由 |
 
 - **不包含** `/console/**` 控制面板页面、Thymeleaf 模板、声明式/iframe 面板渲染，也不存在 `enable`/`disable` 独立端点。
-- Bearer 比较为 SHA-256 摘要的常量时间比较；密钥不进入日志或响应。未配置密钥且仅监听回环地址时生成临时密钥并只在标准输出打印一次；监听非回环地址且无显式密钥时拒绝启动。
-- 会话 Cookie 为 `HttpOnly`、`SameSite=Lax`，空闲 30 分钟过期；`XSRF-TOKEN` 可读 Cookie 与 `X-CSRF-Token` 请求头匹配后，会话写请求才被接受；Bearer 免 CSRF。
-- 认证失败按来源 IP 每 60 秒最多 5 次，后续请求返回 `429 AUTH_RATE_LIMITED`；错误统一使用 RFC 9457 `ProblemDetail` 与稳定 `code`。
+- **路径默认拒绝**：只精确公开 `GET/HEAD /api/v1/health`、`/console/login` 与插件 `publicPaths`，其余路径一律先认证。含百分号编码、分号、反斜杠、控制字符、重复斜杠或点段的原始 URI 直接 400，避免 Filter 与 Spring MVC 路径解释不一致。真实嵌入式 Tomcat 的原始请求回归已覆盖编码绕过。
+- Bearer 比较为 SHA-256 摘要的常量时间比较；密钥不进入日志或响应。未配置密钥且**最终有效**监听地址为回环时生成临时密钥并只在标准输出打印一次；命令行/环境变量把有效 `server.address` 覆盖为非回环且无显式密钥时拒绝启动。
+- 会话 Cookie 为 `HttpOnly`、`SameSite=Lax`，服务端空闲 30 分钟过期；活跃访问每 5 分钟重发 Cookie 滑动浏览器期限。`XSRF-TOKEN` 可读 Cookie 与 `X-CSRF-Token` 请求头匹配后，会话写请求才被接受；Bearer 免 CSRF。HTTPS/反向代理终止 TLS 时可设置 `auth.cookieSecure=true`（或直接 TLS 连接由 `request.isSecure` 自动判定）为两个 Cookie 添加 `Secure`；非回环部署必须经 TLS 反向代理并启用该配置，应用自身只提供 HTTP。
+- 认证失败按来源 IP 每 60 秒最多 5 次；**先验证凭证再决定限流**，合法 Bearer、会话与登录不受失败计数影响，只有缺失/错误凭证才返回 `429 AUTH_RATE_LIMITED`；错误统一使用 RFC 9457 `ProblemDetail` 与稳定 `code`。
+- 全部响应（含 401/403/429）添加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Content-Security-Policy: frame-ancestors 'self'` 与 `Referrer-Policy: no-referrer`。
 
 ## 运行
 
 `YUUKA_HOME` 解析顺序：`-Dyuuka.home` → `YUUKA_HOME` → 进程工作目录。默认目录为 `config/`、`plugins/`、`data/`、`logs/`；可用 `yuuka.paths.plugins` / `YUUKA_PATHS_PLUGINS` 等系统属性或环境变量覆盖，配置文件内的 `plugins.directory` 相对 `YUUKA_HOME`。
 
-`config/yuuka-bot.json` 支持 `server.address/port`、`auth.tokenEnv/token`、`plugins.directory`、`console.enabled`、`logging.level`。管理令牌推荐放在 `YUUKA_AUTH_TOKEN` 环境变量中。
+`config/yuuka-bot.json` 支持 `server.address/port`、`auth.tokenEnv/token/cookieSecure`、`plugins.directory`、`console.enabled`、`logging.level`。管理令牌推荐放在 `YUUKA_AUTH_TOKEN` 环境变量中。`console.enabled=false` 会拦截登录、注销及未来全部 `/console/**` 入口；关闭控制台不影响 `/api/v1/**` 与插件路由。
 
 在宿主目录执行:
 
@@ -87,6 +90,6 @@ cd ..\plugins\example-plugins
 .\gradlew.bat clean test bootJar --console=plain
 ```
 
-测试覆盖契约、元数据校验/拒绝、依赖图与拓扑、可选依赖、循环与重复 ID、配置深冻结/diff/全有或全无、作用域事件总线、调度器、多 parent Spring 注入、泄漏检测、完整 HTTP 认证/CSRF、配置、批量操作、重扫加载及真实插件 JAR 的端到端热重载。测试临时文件强制落在各模块 `build/tmp`，运行目录默认在 `build/test-home`。
+测试覆盖契约、元数据校验/拒绝、依赖图与拓扑、可选依赖、循环与重复 ID、配置原始视图首次生效/深冻结/diff/全有或全无/快照一致性、作用域事件自动注销、调度器与路由原子 quiesce、多 parent Spring 注入、泄漏检测、真实嵌入式 Tomcat 原始编码路径拒绝、默认拒绝与安全响应头、先验凭证再限流、控制台开关、Cookie 安全属性、适配器监督与租约回收、构造器/启动/停止失败隔离、配置与批量操作、重扫加载及真实插件 JAR 的端到端热重载。测试临时文件强制落在各模块 `build/tmp`，运行目录默认在 `build/test-home`。
 
 Linux 使用 `bash ./gradlew clean test bootJar --console=plain`。`.github/workflows/ci.yml` 在 `windows-latest` 与 `ubuntu-latest` 上用 Temurin JDK 25 执行同一构建与测试。
