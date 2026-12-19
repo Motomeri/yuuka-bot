@@ -1,4 +1,4 @@
-package io.github.motomeri.yuukabot
+package io.github.motomeri.yuukabot.host
 
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.runApplication

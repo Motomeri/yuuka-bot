@@ -1,4 +1,4 @@
-package io.github.motomeri.yuukabot
+package io.github.motomeri.yuukabot.host
 
 import org.junit.jupiter.api.Test
 import org.springframework.boot.test.context.SpringBootTest
