@@ -137,15 +137,18 @@ internal class PluginSpringBridge(
             extensions.revoke(runtime.pluginId)
             state.codecRegistrations.forEach { runCatching { it.close() } }
             state.codecRegistrations = emptyList()
+            var fatalError: VirtualMachineError? = null
             try {
                 plugin.invokeOnStopForHost()
             } catch (error: Throwable) {
                 logger.error("Plugin onStop hook failed: id={}", runtime.pluginId, error)
+                fatalError = error.findVirtualMachineError()
             } finally {
                 runCatching { context.close() }
                 synchronized(this) { attached.remove(plugin) }
                 logger.info("Plugin stopped: id={}", runtime.pluginId)
             }
+            fatalError?.let { throw it }
         }
     }
 

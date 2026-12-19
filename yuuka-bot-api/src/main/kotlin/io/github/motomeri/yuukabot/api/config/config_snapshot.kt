@@ -71,6 +71,8 @@ data class ConfigChangedEvent(
     val revision: Long,
     val diff: ConfigDiff,
     val config: PluginConfig<*>,
+    /** 发布时捕获的不可变值与 revision, 延迟读取旧事件不受后续重载影响. */
+    val snapshot: ConfigSnapshot<*> = ConfigSnapshot(config.current(), revision),
     override val occurredAt: Instant = Instant.now(),
 ) : BotEvent {
     override val typeId get() = CommonEventTypes.CONFIG_CHANGED

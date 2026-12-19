@@ -304,7 +304,9 @@ internal class MultiParentApplicationContext(
 
         private fun firstProvider(): ObjectProvider<T> {
             for (context in orderedContexts()) {
-                if (localNames(context, requiredType, allowEagerInit = allowEagerInit).isNotEmpty()) {
+                // getObject/getIfAvailable/getIfUnique 与 Spring 原生一致: 允许初始化 FactoryBean
+                // 才能判断产品类型; 只有 stream/iterator 保留调用方 allowEagerInit=false 的语义.
+                if (localNames(context, requiredType, allowEagerInit = true).isNotEmpty()) {
                     return context.localFactory.getBeanProvider(requiredType)
                 }
             }

@@ -13,7 +13,9 @@ import io.github.motomeri.yuukabot.api.event.MessageEvent
 import org.slf4j.LoggerFactory
 import java.time.Clock
 import java.util.UUID
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 一个在线或离线 Bot 的完整内部绑定.
@@ -35,14 +37,16 @@ internal data class BotBinding(
  * 同一身份再次注册视为重连, 不同身份占用已有 BotId 时拒绝后来者; 注销只把 Bot 标记离线,
  * 连接关闭时原子移除该连接的绑定, 但保留 BotId 对适配器插件 ID 的租约, 使同一插件的新连接
  * 可以接管而其它插件仍不能抢占. [releasePlugin] 在插件卸载时清除租约. 所有状态修改串行
- * 执行, 且锁外才调用适配器或发布事件, 避免业务监听器重入造成死锁.
+ * 执行; 事件只入队, 由独立单一后台 drainer 按序发布, 慢/阻塞监听器不会拖住关闭或租约回收.
  *
- * @param eventBus 发布 Bot 上线与离线事件的同步事件总线.
+ * @param eventBus 发布 Bot 上线与离线事件的事件总线.
  * @param clock 生成连接时间的时钟, 测试可注入可控时钟.
+ * @param eventErrorHandler Error 级发布失败的传播入口; 默认从 drainer 任务抛出.
  */
 internal class BotRegistry(
     private val eventBus: EventBus,
     private val clock: Clock = Clock.systemUTC(),
+    private val eventErrorHandler: (Throwable) -> Unit = { throw it },
 ) {
 
     private val lock = Any()
@@ -50,8 +54,10 @@ internal class BotRegistry(
     private val pluginLeases = LinkedHashMap<BotId, String>()
     private val activeConnections = LinkedHashSet<AdapterConnection>()
     private val pendingEvents = ArrayDeque<BotEvent>()
-    private val eventDrainLock = ReentrantLock()
-    private var eventDrainerThread: Thread? = null
+    private val drainScheduled = AtomicBoolean(false)
+    private val eventExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread.ofPlatform().daemon(true).name("yuuka-bot-event-drainer").unstarted(runnable)
+    }
 
     /**
      * 创建一次适配器连接, 但尚未启动适配器.
@@ -162,7 +168,7 @@ internal class BotRegistry(
                 }
             }
         }
-        if (outcome is RegistrationOutcome.Accepted) drainEvents()
+        if (outcome is RegistrationOutcome.Accepted) scheduleDrain()
     }
 
     /**
@@ -196,7 +202,7 @@ internal class BotRegistry(
                 event.occurredAt,
             )
         }
-        if (result.offlineEvent != null) drainEvents()
+        if (result.offlineEvent != null) scheduleDrain()
     }
 
     /**
@@ -242,32 +248,44 @@ internal class BotRegistry(
                 event.occurredAt,
             )
         }
-        if (offlineEvents.isNotEmpty()) drainEvents()
+        if (offlineEvents.isNotEmpty()) scheduleDrain()
     }
 
     /**
-     * 单一线程排空有序事件队列; 事件监听器重入产生的新事件由当前 drainer 继续按序发布.
+     * 唤醒独立单一后台 drainer; 状态变更方不等待同步监听器返回.
      *
-     * 事件在状态锁内按状态转换顺序入队, 锁外由唯一 drainer 发布, 避免并发上下线事件乱序
-     * 同时不让同步监听器回调在注册表状态锁内执行导致死锁.
+     * drainScheduled 在任务开始前复位, Error 杀死任务后下一次入队可重新启动 drainer.
      */
-    private fun drainEvents() {
-        if (eventDrainerThread === Thread.currentThread()) return
-        eventDrainLock.lock()
+    private fun scheduleDrain() {
+        if (!drainScheduled.compareAndSet(false, true)) return
         try {
-            if (eventDrainerThread === Thread.currentThread()) return
-            eventDrainerThread = Thread.currentThread()
-            while (true) {
-                val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
-                try {
-                    eventBus.publish(event)
-                } catch (error: Throwable) {
-                    logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
+            eventExecutor.execute {
+                drainScheduled.set(false)
+                while (true) {
+                    val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
+                    try {
+                        eventBus.publish(event)
+                    } catch (error: Exception) {
+                        if (error is InterruptedException) Thread.currentThread().interrupt()
+                        logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
+                    } catch (error: Throwable) {
+                        eventErrorHandler(error)
+                    }
                 }
             }
-        } finally {
-            eventDrainerThread = null
-            eventDrainLock.unlock()
+        } catch (error: Throwable) {
+            drainScheduled.set(false)
+            throw error
+        }
+    }
+
+    /** 测试/停机辅助: 等待此前入队的事件发布任务结束, 不等待未入队的后续事件. */
+    internal fun awaitEventDelivery(timeout: java.time.Duration): Boolean {
+        return try {
+            eventExecutor.submit {}.get(timeout.toMillis(), TimeUnit.MILLISECONDS)
+            true
+        } catch (_: java.util.concurrent.TimeoutException) {
+            false
         }
     }
 

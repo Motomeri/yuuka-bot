@@ -2,8 +2,11 @@ package io.github.motomeri.yuukabot.core.plugin
 
 import io.github.motomeri.yuukabot.api.event.Subscription
 import io.github.motomeri.yuukabot.sdk.web.PluginWebRoutes
-import jakarta.servlet.AsyncEvent
-import jakarta.servlet.AsyncListener
+import jakarta.servlet.AsyncContext
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletRequestWrapper
+import jakarta.servlet.ServletRequest
+import jakarta.servlet.ServletResponse
 import org.slf4j.LoggerFactory
 import org.springframework.http.MediaType
 import org.springframework.web.servlet.function.HandlerFunction
@@ -129,13 +132,19 @@ internal class PluginWebRegistry {
                 HandlerFunction<ServerResponse> { nestedRequest ->
                     val previous = Thread.currentThread().contextClassLoader
                     Thread.currentThread().contextClassLoader = deployment.classLoader
-                    var deferRelease = false
                     try {
-                        val response = handler.handle(nestedRequest)
-                        val servletRequest = nestedRequest.servletRequest()
-                        if (servletRequest.isAsyncStarted) {
-                            deferRelease = attachAsyncRelease(servletRequest, release)
+                        val original = nestedRequest.servletRequest()
+                        val noAsync = object : HttpServletRequestWrapper(original) {
+                            override fun startAsync(): AsyncContext =
+                                throw IllegalStateException("Async plugin web routes are not supported")
+
+                            override fun startAsync(request: ServletRequest, response: ServletResponse): AsyncContext =
+                                throw IllegalStateException("Async plugin web routes are not supported")
                         }
+                        val guardedRequest = object : ServerRequest by nestedRequest {
+                            override fun servletRequest(): HttpServletRequest = noAsync
+                        }
+                        val response = handler.handle(guardedRequest)
                         if (isUnsupportedAsyncResponse(response)) {
                             logger.warn(
                                 "Rejected async plugin web response, pluginId={}, path={}",
@@ -174,7 +183,7 @@ internal class PluginWebRegistry {
                             )
                     } finally {
                         Thread.currentThread().contextClassLoader = previous
-                        if (!deferRelease) release()
+                        release()
                     }
                 }
             }
@@ -187,26 +196,6 @@ internal class PluginWebRegistry {
         return typeName.endsWith("AsyncServerResponse") ||
             typeName.contains("SseServerResponse") ||
             typeName.contains("StreamingServerResponse")
-    }
-
-    /**
-     * 已主动 startAsync 的请求把名额保留到异步完成/错误/超时; 返回是否成功挂接监听.
-     */
-    private fun attachAsyncRelease(servletRequest: jakarta.servlet.ServletRequest, release: () -> Unit): Boolean {
-        return try {
-            val listener = object : AsyncListener {
-                override fun onComplete(event: AsyncEvent) = release()
-                override fun onTimeout(event: AsyncEvent) = release()
-                override fun onError(event: AsyncEvent) = release()
-                override fun onStartAsync(event: AsyncEvent) {
-                    event.asyncContext.addListener(this)
-                }
-            }
-            servletRequest.asyncContext.addListener(listener)
-            true
-        } catch (_: IllegalStateException) {
-            false
-        }
     }
 
     private inner class Deployment(

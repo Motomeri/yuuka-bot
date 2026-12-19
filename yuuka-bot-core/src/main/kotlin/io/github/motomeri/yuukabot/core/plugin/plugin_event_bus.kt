@@ -119,7 +119,7 @@ internal class PluginSchedulerImpl(
     private var accepting = true
     private var closed = false
     private var activeTasks = 0
-    private val serialChains = ConcurrentHashMap<Any, CompletableFuture<Void>>()
+    private val serialLanes = ConcurrentHashMap<Any, SerialLane>()
     private val timer = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread.ofPlatform().daemon(true).name("$pluginId-timer").unstarted(runnable)
     }
@@ -147,7 +147,7 @@ internal class PluginSchedulerImpl(
 
     override fun <T> submit(task: () -> T): Future<T> {
         val release = requireTicket()
-        val started = AtomicBoolean(false)
+        val lifecycleLock = Any()
         val future = object : FutureTask<T>(Callable {
             try {
                 task()
@@ -156,17 +156,16 @@ internal class PluginSchedulerImpl(
             }
         }) {
             override fun run() {
-                if (isCancelled) return
-                started.set(true)
-                super.run()
+                synchronized(lifecycleLock) {
+                    if (isCancelled) return
+                    super.run()
+                }
             }
 
-            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean = synchronized(lifecycleLock) {
                 val cancelled = super.cancel(mayInterruptIfRunning)
-                // 未开始的任务被取消后 Callable 永不执行, 必须在取消成功时释放准入名额;
-                // 已开始的任务仍由任务体 finally 在真正退出后释放, 不能提前扣减.
-                if (cancelled && !started.get()) release()
-                return cancelled
+                if (cancelled) release()
+                cancelled
             }
         }
         try {
@@ -183,22 +182,55 @@ internal class PluginSchedulerImpl(
 
     override fun executeSerial(key: Any, task: () -> Unit) {
         val release = requireTicket()
-        val next: CompletableFuture<Void>
+        val lane = serialLanes.computeIfAbsent(key) { SerialLane() }
+        val item = SerialItem(task, release)
+        val shouldStart = lane.enqueue(item)
         try {
-            next = serialChains.compute(key) { _, previous ->
-                val gate = previous ?: CompletableFuture.completedFuture(null)
-                gate.handle { _, _ -> null }.thenRunAsync({
-                    runReserved(task, isolate = true, release = release)
-                }, executor)
-            } ?: throw IllegalStateException("Unable to queue serial task for $pluginId")
+            if (shouldStart) executor.execute { drainSerialLane(lane) }
+        } catch (error: RejectedExecutionException) {
+            lane.abortQueued()
+            throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
         } catch (error: Throwable) {
-            release()
+            lane.abortQueued()
             throw error
         }
-        // 取消或执行器拒绝导致任务体未运行时也必须释放已占用的准入名额.
-        next.whenComplete { _, _ ->
-            release()
-            serialChains.remove(key, next)
+    }
+
+    private fun drainSerialLane(lane: SerialLane) {
+        while (true) {
+            val item = lane.next() ?: return
+            if (synchronized(stateLock) { closed }) {
+                item.release()
+                continue
+            }
+            runReserved(item.task, isolate = true, release = item.release)
+        }
+    }
+
+    private class SerialItem(val task: () -> Unit, val release: () -> Unit)
+
+    private class SerialLane {
+        private val lock = Any()
+        private val queue = ArrayDeque<SerialItem>()
+        private var scheduled = false
+
+        fun enqueue(item: SerialItem): Boolean = synchronized(lock) {
+            queue.addLast(item)
+            if (scheduled) false else {
+                scheduled = true
+                true
+            }
+        }
+
+        fun next(): SerialItem? = synchronized(lock) {
+            val item = queue.removeFirstOrNull()
+            if (item == null) scheduled = false
+            item
+        }
+
+        fun abortQueued() {
+            val remaining = synchronized(lock) { queue.toList().also { queue.clear() } }
+            remaining.forEach { it.release() }
         }
     }
 
@@ -258,8 +290,7 @@ internal class PluginSchedulerImpl(
             closed = true
             accepting = false
         }
-        serialChains.values.forEach { it.cancel(false) }
-        serialChains.clear()
+        serialLanes.values.forEach { it.abortQueued() }
         timer.shutdownNow()
         executor.shutdownNow()
         try {

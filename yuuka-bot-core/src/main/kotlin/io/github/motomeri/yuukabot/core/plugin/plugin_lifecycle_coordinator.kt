@@ -740,6 +740,7 @@ internal class PluginLifecycleCoordinator(
             report.warnings += warnings
             val scope = extensions.scope(id)
             val scheduler = scope?.scheduler
+            var fatalError: VirtualMachineError? = null
             try {
                 if (loader != null) {
                     val previous = Thread.currentThread().contextClassLoader
@@ -755,6 +756,7 @@ internal class PluginLifecycleCoordinator(
             } catch (error: Throwable) {
                 report.warnings += "Plugin $id stop raised: ${error.message}"
                 logger.warn("Plugin stop failed, continuing unload: id={}", id, error)
+                fatalError = error.findVirtualMachineError()
             }
             configManager.deactivate(id)
             extensions.revoke(id)
@@ -773,6 +775,7 @@ internal class PluginLifecycleCoordinator(
             if (scheduleLeakCheck && loader != null && scheduler != null) {
                 leakDetector.watch(id, loader, scheduler)
             }
+            fatalError?.let { throw it }
         }
     }
 

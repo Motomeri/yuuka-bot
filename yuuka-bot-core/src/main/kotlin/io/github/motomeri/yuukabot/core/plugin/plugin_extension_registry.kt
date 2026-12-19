@@ -23,6 +23,7 @@ internal class PluginScope(
     val pluginId: String,
     globalBus: EventBus,
     private val webRegistry: PluginWebRegistry,
+    private val closeGrace: Duration = Duration.ofSeconds(5),
 ) : AutoCloseable {
     private val localBus = EventBusImpl()
     private val stateLock = Any()
@@ -82,6 +83,23 @@ internal class PluginScope(
             closed = true
             subscriptions.toList().also { subscriptions.clear() }
         }
+        // 即使调用方跳过 quiesce (启动失败回滚/直接 revoke), 关闭自身也先关准入并有界等待.
+        eventBus.beginQuiesce()
+        scheduler.beginQuiesce()
+        if (!eventBus.awaitIdle(closeGrace)) {
+            org.slf4j.LoggerFactory.getLogger(PluginScope::class.java).warn(
+                "Plugin scope close timed out waiting for event listeners: pluginId={}",
+                pluginId,
+            )
+        }
+        if (!scheduler.awaitIdle(closeGrace)) {
+            org.slf4j.LoggerFactory.getLogger(PluginScope::class.java).warn(
+                "Plugin scope close timed out waiting for scheduled tasks: pluginId={}, active={}",
+                pluginId,
+                scheduler.activeTaskCount,
+            )
+        }
+        webRegistry.quiesce(pluginId, closeGrace)
         toClose.forEach { runCatching { it.close() } }
         webRegistry.remove(pluginId)
         scheduler.close()
@@ -97,6 +115,7 @@ internal class PluginScope(
 internal class PluginExtensionRegistry(
     private val globalBus: EventBus,
     val webRegistry: PluginWebRegistry,
+    private val closeGrace: Duration = Duration.ofSeconds(5),
 ) : AutoCloseable {
     private val scopes = ConcurrentHashMap<String, PluginScope>()
 
@@ -109,7 +128,7 @@ internal class PluginExtensionRegistry(
     ): PluginScope {
         scopes.remove(pluginId)?.close()
         webRegistry.open(pluginId, basePath, publicPaths, classLoader)
-        val scope = PluginScope(pluginId, globalBus, webRegistry)
+        val scope = PluginScope(pluginId, globalBus, webRegistry, closeGrace)
         scopes[pluginId] = scope
         return scope
     }

@@ -8,6 +8,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 受信适配器插件从提供者到 Bot 连接的宿主侧监督者.
@@ -45,6 +47,13 @@ internal class AdapterSupervisor(
     private val lock = Any()
     private val activeByPlugin = LinkedHashMap<String, MutableList<ActiveAdapter>>()
     private val quarantinedStarts = AtomicInteger(0)
+    private val quarantinedCloses = AtomicInteger(0)
+    private data class CloseAttempt(
+        val done: CountDownLatch = CountDownLatch(1),
+        val failure: AtomicReference<Throwable?> = AtomicReference(null),
+        var thread: Thread? = null,
+    )
+    private val adapterClosures = ConcurrentHashMap<BotAdapter, CloseAttempt>()
 
     /**
      * 创建并启动一个插件的全部适配器提供者.
@@ -109,6 +118,9 @@ internal class AdapterSupervisor(
     /** 超时后仍未退出、正处于隔离监督中的适配器启动线程数量. */
     fun quarantinedStartCount(): Int = quarantinedStarts.get()
 
+    /** 超时后仍在后台退出的适配器 close 线程数量. */
+    fun quarantinedCloseCount(): Int = quarantinedCloses.get()
+
     /**
      * 在命名虚拟线程中调用适配器启动并施加有界等待; 超时中断并监督迟到退出.
      */
@@ -129,10 +141,22 @@ internal class AdapterSupervisor(
                 completed.countDown()
             }
         }
-        if (!completed.await(startTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
+        var interrupted: InterruptedException? = null
+        try {
+            completed.await(startTimeout.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (error: InterruptedException) {
+            interrupted = error
+        }
+        if (!completed.await(0, TimeUnit.MILLISECONDS)) {
             thread.interrupt()
-            val exitedGracefully = startCancellationGrace.toMillis() == 0L ||
-                completed.await(startCancellationGrace.toMillis(), TimeUnit.MILLISECONDS)
+            if (startCancellationGrace.toMillis() > 0) {
+                try {
+                    completed.await(startCancellationGrace.toMillis(), TimeUnit.MILLISECONDS)
+                } catch (error: InterruptedException) {
+                    if (interrupted == null) interrupted = error
+                }
+            }
+            val exitedGracefully = completed.count == 0L
             if (!exitedGracefully) {
                 quarantinedStarts.incrementAndGet()
                 val graceMs = startCancellationGrace.toMillis()
@@ -166,10 +190,15 @@ internal class AdapterSupervisor(
                 }
             }
             val suffix = if (exitedGracefully) "cancelled" else "quarantined"
-            throw IllegalStateException(
+            val timeoutError = IllegalStateException(
                 "Adapter start timed out after ${startTimeout.toMillis()} ms ($suffix): " +
                     "pluginId=$pluginId, bean=$beanName",
             )
+            if (interrupted != null) {
+                Thread.currentThread().interrupt()
+                throw interrupted
+            }
+            throw timeoutError
         }
         failure.get()?.let { throw it }
     }
@@ -203,37 +232,56 @@ internal class AdapterSupervisor(
     }
 
     private fun closeAdapterBounded(pluginId: String, beanName: String, adapter: BotAdapter) {
-        val completed = CountDownLatch(1)
-        val failure = AtomicReference<Throwable?>()
-        val closer = Thread.ofVirtual().name("adapter-close-$pluginId-$beanName").start {
-            try {
-                adapter.close()
-            } catch (error: Throwable) {
-                failure.set(error)
-            } finally {
-                completed.countDown()
+        var interrupted = Thread.interrupted()
+        val fresh = CloseAttempt()
+        val attempt = adapterClosures.putIfAbsent(adapter, fresh) ?: fresh.also { created ->
+            val closer = Thread.ofVirtual().name("adapter-close-$pluginId-$beanName").start {
+                try {
+                    adapter.close()
+                } catch (error: Throwable) {
+                    created.failure.set(error)
+                } finally {
+                    created.done.countDown()
+                }
+            }
+            created.thread = closer
+        }
+        val completed = try {
+            attempt.done.await(closeTimeout.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            interrupted = true
+            false
+        }
+        if (!completed) {
+            attempt.thread?.interrupt()
+            if (quarantinedCloses.incrementAndGet() >= 0) {
+                logger.warn(
+                    "Adapter close still running after {} ms (single-flight quarantined): pluginId={}, bean={}",
+                    closeTimeout.toMillis(), pluginId, beanName,
+                )
+                Thread.ofVirtual().name("adapter-close-reaper-$pluginId-$beanName").start {
+                    while (true) {
+                        try {
+                            attempt.done.await()
+                            break
+                        } catch (_: InterruptedException) {
+                            // 保持监督直到 close 实际退出.
+                        }
+                    }
+                    quarantinedCloses.decrementAndGet()
+                    adapterClosures.remove(adapter, attempt)
+                }
+            }
+        } else {
+            adapterClosures.remove(adapter, attempt)
+            attempt.failure.get()?.let { error ->
+                logger.warn(
+                    "Adapter close failed, pluginId={}, bean={}, reason={}",
+                    pluginId, beanName, error.message ?: error.javaClass.simpleName, error,
+                )
             }
         }
-        if (!completed.await(closeTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
-            closer.interrupt()
-            logger.warn(
-                "Adapter close timed out after {} ms; connection and lease will still be released: " +
-                    "pluginId={}, bean={}",
-                closeTimeout.toMillis(),
-                pluginId,
-                beanName,
-            )
-            return
-        }
-        failure.get()?.let { error ->
-            logger.warn(
-                "Adapter close failed, pluginId={}, bean={}, reason={}",
-                pluginId,
-                beanName,
-                error.message ?: error.javaClass.simpleName,
-                error,
-            )
-        }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     private companion object {

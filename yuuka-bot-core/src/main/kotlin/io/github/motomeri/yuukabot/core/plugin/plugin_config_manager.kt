@@ -233,11 +233,11 @@ internal class PluginConfigManager(
         val configClass = metadata.configClass
         if (configClass != null) {
             if (loadedClassLoader != null) {
-                bindTyped(root, configClass, loadedClassLoader, fileFor(metadata.id))
+                freezeTyped(bindTyped(root, configClass, loadedClassLoader, fileFor(metadata.id)))
             } else {
                 val parent = javaClass.classLoader
                 URLClassLoader(arrayOf(pluginJar.toUri().toURL()), parent).use { temporaryLoader ->
-                    bindTyped(root, configClass, temporaryLoader, fileFor(metadata.id))
+                    freezeTyped(bindTyped(root, configClass, temporaryLoader, fileFor(metadata.id)))
                 }
             }
         }
@@ -273,7 +273,9 @@ internal class PluginConfigManager(
                 continue
             }
             val typed = try {
-                current.metadata.configClass?.let { bindTyped(raw, it, current.classLoader, path) }
+                current.metadata.configClass?.let {
+                    freezeTyped(bindTyped(raw, it, current.classLoader, path))
+                }
             } catch (error: ConfigBindingException) {
                 bindingFailure = true
                 errors[id] = error.errors.joinToString("; ") { "${it.path}: ${it.message}" }
@@ -287,7 +289,7 @@ internal class PluginConfigManager(
             next[id] = ReloadCandidate(
                 id,
                 raw,
-                typed?.let(::freezeTyped),
+                typed,
                 frozen,
                 diffJson(current.lastRaw, raw),
             )
@@ -519,7 +521,14 @@ internal class PluginConfigManager(
                     )
 
                 else -> {
-                    if (value.javaClass.isRecord) return freezeRecord(value, visited)
+                    if (value.javaClass.isRecord) {
+                        if (visited.put(value, value) != null) {
+                            throw ConfigBindingException(
+                                listOf(ConfigFieldError("$", "cyclic configuration record is not supported")),
+                            )
+                        }
+                        return freezeRecord(value, visited)
+                    }
                     if (isImmutableJdkValue(value.javaClass)) return value
                     if (isOpaquePlatformType(value.javaClass)) {
                         throw ConfigBindingException(
@@ -615,7 +624,7 @@ internal class PluginConfigManager(
                 }
                 arguments[index] = freezeValue(original, visited)
             }
-            return try {
+            val frozen = try {
                 val constructor = type.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
                 constructor.trySetAccessible()
                 constructor.newInstance(*arguments)
@@ -629,6 +638,30 @@ internal class PluginConfigManager(
                     ),
                 )
             }
+            for ((index, component) in components.withIndex()) {
+                val exposed = try {
+                    component.accessor.invoke(frozen)
+                } catch (error: Exception) {
+                    throw ConfigBindingException(
+                        listOf(ConfigFieldError("$.${component.name}", "cannot revalidate frozen record component")),
+                    )
+                }
+                val supplied = arguments[index]
+                val requiresIdentity = supplied is Collection<*> || supplied is Map<*, *> ||
+                    supplied is Pair<*, *> || supplied is Triple<*, *, *> ||
+                    (supplied != null && supplied.javaClass.isRecord)
+                if (requiresIdentity && exposed !== supplied || !requiresIdentity && exposed != supplied) {
+                    throw ConfigBindingException(
+                        listOf(
+                            ConfigFieldError(
+                                "$.${component.name}",
+                                "record component does not preserve its frozen value (defensive mutable copy rejected)",
+                            ),
+                        ),
+                    )
+                }
+            }
+            return frozen
         }
     }
 
