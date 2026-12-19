@@ -79,6 +79,22 @@ class BotRegistryTest {
     }
 
     @Test
+    fun `注册时保存独立的能力集合快照`() {
+        val adapter = FakeBotAdapter()
+        val connection = registry.openConnection("adapter-qq", adapter) {}
+        val mutableSegments = mutableSetOf<NamespacedIdentifier>(
+            NamespacedIdentifier("common", "text"),
+        )
+        adapter.capabilities = AdapterCapabilities(supportedSegments = mutableSegments)
+        connection.registerBot(alice, "Yuuka")
+
+        mutableSegments += NamespacedIdentifier("common", "at")
+
+        val snapshot = assertNotNull(registry.binding(alice)).info.capabilities
+        assertEquals(setOf(NamespacedIdentifier("common", "text")), snapshot.supportedSegments)
+    }
+
+    @Test
     fun `注销把 Bot 标记离线并发布事件后同一身份可重连`() {
         val adapter = FakeBotAdapter()
         val connection = registry.openConnection("adapter-qq", adapter) {}

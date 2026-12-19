@@ -302,13 +302,16 @@ internal class BotRegistry(
         }
 
         val connectedAt = clock.instant()
+        val capabilitiesSnapshot = capabilities.copy(
+            supportedSegments = capabilities.supportedSegments.toSet(),
+        )
         val info = BotInfo(
             botId = botId,
             displayName = displayName,
             online = true,
             adapterPluginId = connection.adapterPluginId,
             connectionId = connection.connectionId,
-            capabilities = capabilities,
+            capabilities = capabilitiesSnapshot,
             connectedAt = connectedAt,
         )
         bindings[botId] = BotBinding(info = info, adapter = connection.adapter)
