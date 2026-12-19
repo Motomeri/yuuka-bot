@@ -37,3 +37,6 @@ out/
 
 ### Kotlin ###
 .kotlin
+
+### YuukaBot runtime ###
+/logs/
