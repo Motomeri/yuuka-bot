@@ -20,8 +20,9 @@ import java.time.Clock
 /**
  * 宿主核心服务的 Spring 装配.
  *
- * 仅注册宿主能力 Bean, 不扫描或加载插件, 不提供适配器接入 Bean 或网络端点. 约定依赖名
- * 由装配集中维护, 组件本身保持可独立构造测试.
+ * 仅注册宿主能力 Bean, 不扫描或加载插件, 不提供网络端点. 受信连接工厂 Bean 只供宿主
+ * 插件管理器编排适配器使用, 业务插件仍通过 api 的 [BotBus] 交互. 约定依赖名由装配集中
+ * 维护, 组件本身保持可独立构造测试.
  */
 @Configuration(proxyBeanMethods = false)
 internal class BotCoreConfiguration {
