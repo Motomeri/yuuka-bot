@@ -97,14 +97,20 @@ class HostPathEnvironmentPostProcessor : EnvironmentPostProcessor, Ordered {
             HostRuntimeProperties.AUTH_TOKEN_ENV to tokenEnv,
             "logging.file.name" to paths.logsDirectory.resolve(LOG_FILE_NAME).toString(),
         )
-        if (environment.getProperty(HostRuntimeProperties.CONSOLE_ENABLED) == null) {
+        val consoleOverride = environment.getProperty(HostRuntimeProperties.CONSOLE_ENABLED)
+        if (consoleOverride != null) {
+            HostBooleanSetting.parse(consoleOverride, HostRuntimeProperties.CONSOLE_ENABLED, true)
+        } else {
             properties[HostRuntimeProperties.CONSOLE_ENABLED] = hostConfig.consoleEnabled.toString()
         }
         if (configuredToken != null) {
             properties[HostRuntimeProperties.AUTH_TOKEN] = configuredToken
         }
-        if (hostConfig.cookieSecure) {
-            properties[HostRuntimeProperties.AUTH_COOKIE_SECURE] = "true"
+        val cookieSecureOverride = environment.getProperty(HostRuntimeProperties.AUTH_COOKIE_SECURE)
+        if (cookieSecureOverride != null) {
+            HostBooleanSetting.parse(cookieSecureOverride, HostRuntimeProperties.AUTH_COOKIE_SECURE, false)
+        } else {
+            properties[HostRuntimeProperties.AUTH_COOKIE_SECURE] = hostConfig.cookieSecure.toString()
         }
         if (environment.getProperty("server.port") == null) {
             properties["server.port"] = hostConfig.port.toString()

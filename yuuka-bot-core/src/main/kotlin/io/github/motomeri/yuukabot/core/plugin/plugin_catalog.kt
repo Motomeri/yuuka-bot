@@ -127,10 +127,11 @@ internal class PluginCatalog(
                 candidates.size > 1 -> {
                     newErrors[id] = "duplicate plugin id '$id' in JARs: " +
                         candidates.joinToString { it.path.fileName.toString() }
-                    if (candidate.path.toAbsolutePath().normalize() !=
-                        old.path.toAbsolutePath().normalize() ||
-                        candidate.fingerprint != old.fingerprint
-                    ) {
+                    val changed = candidates.any { item ->
+                        item.path.toAbsolutePath().normalize() != old.path.toAbsolutePath().normalize() ||
+                            item.fingerprint != old.fingerprint
+                    }
+                    if (changed) {
                         pendingReload += id
                     }
                 }

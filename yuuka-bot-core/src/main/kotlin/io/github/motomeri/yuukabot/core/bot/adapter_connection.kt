@@ -25,6 +25,7 @@ internal class AdapterConnection(
 ) : BotConnection {
 
     internal val closed = AtomicBoolean(false)
+    private val lifecycleLock = Any()
 
     override fun registerBot(botId: BotId, displayName: String) {
         registry.registerBot(this, botId, displayName)
@@ -35,33 +36,37 @@ internal class AdapterConnection(
     }
 
     override fun publish(event: MessageEvent) {
-        if (closed.get()) {
-            logger.warn(
-                "Ignoring message from closed adapter connection, connectionId={}, botId={}",
-                connectionId,
-                event.sourceBotId,
-            )
-            return
-        }
+        // 与 close 使用同一连接生命周期锁: 归属检查与入队要么完整发生在关闭前,
+        // 要么关闭后直接拒绝, 不会在租约回收/新连接接管后把旧连接消息写入管线.
+        synchronized(lifecycleLock) {
+            if (closed.get()) {
+                logger.warn(
+                    "Ignoring message from closed adapter connection, connectionId={}, botId={}",
+                    connectionId,
+                    event.sourceBotId,
+                )
+                return
+            }
 
-        if (!registry.isOwnedBy(event.sourceBotId, adapterPluginId, connectionId)) {
-            logger.warn(
-                "Rejected message from a bot not owned by this connection, connectionId={}, botId={}",
-                connectionId,
-                event.sourceBotId,
-            )
-            return
-        }
+            if (!registry.isOwnedBy(event.sourceBotId, adapterPluginId, connectionId)) {
+                logger.warn(
+                    "Rejected message from a bot not owned by this connection, connectionId={}, botId={}",
+                    connectionId,
+                    event.sourceBotId,
+                )
+                return
+            }
 
-        try {
-            eventPublisher(event)
-        } catch (error: Exception) {
-            logger.error(
-                "Unexpected failure while submitting inbound message, connectionId={}, botId={}",
-                connectionId,
-                event.sourceBotId,
-                error,
-            )
+            try {
+                eventPublisher(event)
+            } catch (error: Exception) {
+                logger.error(
+                    "Unexpected failure while submitting inbound message, connectionId={}, botId={}",
+                    connectionId,
+                    event.sourceBotId,
+                    error,
+                )
+            }
         }
     }
 
@@ -72,7 +77,7 @@ internal class AdapterConnection(
      */
     override fun close() {
         if (closed.compareAndSet(false, true)) {
-            registry.closeConnection(this)
+            synchronized(lifecycleLock) { registry.closeConnection(this) }
         }
     }
 

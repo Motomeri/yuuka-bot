@@ -6,24 +6,35 @@ import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 受信适配器插件从提供者到 Bot 连接的宿主侧监督者.
  *
- * 只由插件桥接层在启动/停止阶段调用. 每个提供者创建一个适配器, 经 [BotConnectionFactory]
- * 获得唯一连接句柄后启动; 任一启动失败都会逆序关闭本轮已启动的适配器/连接并释放插件
- * BotId 租约. 停止时先关闭适配器, 再关闭连接并统一回收插件租约, 不向插件暴露内部句柄.
+ * 只由插件桥接层在启动/停止阶段调用. `start`、`close` 都在命名虚拟线程执行并有界等待;
+ * 无论适配器是否配合返回, 连接关闭与 BotId 租约回收都不依赖插件代码返回. 超时未退出的
+ * 启动线程进入隔离监督, 等其真正退出后再次关闭连接与适配器.
  *
  * @param connectionFactory 宿主受信连接工厂.
  * @param botRegistry 用于最后回收插件租约的内部注册表.
  * @param startTimeout 单个适配器 [BotAdapter.start] 的最长等待时间.
+ * @param closeTimeout 单个适配器 [BotAdapter.close] 的最长等待时间.
+ * @param startCancellationGrace 启动超时中断后等待启动线程退出的宽限时间.
  */
 internal class AdapterSupervisor(
     private val connectionFactory: BotConnectionFactory,
     private val botRegistry: BotRegistry,
     private val startTimeout: Duration = Duration.ofSeconds(30),
+    private val closeTimeout: Duration = Duration.ofSeconds(5),
+    private val startCancellationGrace: Duration = Duration.ofSeconds(1),
 ) {
+    init {
+        require(!startTimeout.isNegative && !startTimeout.isZero) { "startTimeout must be positive" }
+        require(!closeTimeout.isNegative && !closeTimeout.isZero) { "closeTimeout must be positive" }
+        require(!startCancellationGrace.isNegative) { "startCancellationGrace must not be negative" }
+    }
+
     private data class ActiveAdapter(
         val pluginId: String,
         val beanName: String,
@@ -33,6 +44,7 @@ internal class AdapterSupervisor(
 
     private val lock = Any()
     private val activeByPlugin = LinkedHashMap<String, MutableList<ActiveAdapter>>()
+    private val quarantinedStarts = AtomicInteger(0)
 
     /**
      * 创建并启动一个插件的全部适配器提供者.
@@ -74,7 +86,7 @@ internal class AdapterSupervisor(
     /**
      * 停止一个插件的全部适配器, 关闭连接并释放其 BotId 租约.
      *
-     * 关闭失败只记录日志并继续其它资源与租约回收; 重复调用无副作用.
+     * 适配器 close 的等待有独立预算; 超时只记录并继续, 连接关闭与租约回收在 finally 中完成.
      *
      * @param pluginId 要停止的插件 ID.
      */
@@ -94,8 +106,11 @@ internal class AdapterSupervisor(
     fun activeCount(pluginId: String): Int =
         synchronized(lock) { activeByPlugin[pluginId]?.size ?: 0 }
 
+    /** 超时后仍未退出、正处于隔离监督中的适配器启动线程数量. */
+    fun quarantinedStartCount(): Int = quarantinedStarts.get()
+
     /**
-     * 在命名虚拟线程中调用适配器启动并施加有界等待, 防止平台连接无限占住生命周期线程.
+     * 在命名虚拟线程中调用适配器启动并施加有界等待; 超时中断并监督迟到退出.
      */
     private fun awaitAdapterStart(
         pluginId: String,
@@ -105,7 +120,7 @@ internal class AdapterSupervisor(
     ) {
         val completed = CountDownLatch(1)
         val failure = AtomicReference<Throwable?>()
-        Thread.ofVirtual().name("adapter-start-$pluginId-$beanName").start {
+        val thread = Thread.ofVirtual().name("adapter-start-$pluginId-$beanName").start {
             try {
                 adapter.start(connection)
             } catch (error: Throwable) {
@@ -115,45 +130,109 @@ internal class AdapterSupervisor(
             }
         }
         if (!completed.await(startTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
+            thread.interrupt()
+            val exitedGracefully = startCancellationGrace.toMillis() == 0L ||
+                completed.await(startCancellationGrace.toMillis(), TimeUnit.MILLISECONDS)
+            if (!exitedGracefully) {
+                quarantinedStarts.incrementAndGet()
+                val graceMs = startCancellationGrace.toMillis()
+                logger.warn(
+                    "Adapter start still running after timeout and interrupt, quarantined: " +
+                        "pluginId={}, bean={}, startTimeoutMs={}, graceMs={}",
+                    pluginId,
+                    beanName,
+                    startTimeout.toMillis(),
+                    graceMs,
+                )
+                Thread.ofVirtual().name("adapter-start-reaper-$pluginId-$beanName").start {
+                    try {
+                        while (thread.isAlive) {
+                            try {
+                                thread.join()
+                            } catch (_: InterruptedException) {
+                                // 该监督线程没有外部中断者; 保持等待直到旧启动线程真正退出.
+                            }
+                        }
+                        closeResources(pluginId, beanName, adapter, connection)
+                        logger.warn(
+                            "Quarantined adapter start exited, connection and adapter closed again: " +
+                                "pluginId={}, bean={}",
+                            pluginId,
+                            beanName,
+                        )
+                    } finally {
+                        quarantinedStarts.decrementAndGet()
+                    }
+                }
+            }
+            val suffix = if (exitedGracefully) "cancelled" else "quarantined"
             throw IllegalStateException(
-                "Adapter start timed out after ${startTimeout.toMillis()} ms: " +
+                "Adapter start timed out after ${startTimeout.toMillis()} ms ($suffix): " +
                     "pluginId=$pluginId, bean=$beanName",
             )
         }
         failure.get()?.let { throw it }
     }
 
+    /**
+     * 隔离执行适配器关闭并有界等待; 无论其成功、抛错、超时, 都在 finally 中关闭连接.
+     */
     private fun closeResources(
         pluginId: String,
         beanName: String,
         adapter: BotAdapter?,
         connection: BotConnection?,
     ) {
-        if (adapter != null) {
+        try {
+            if (adapter != null) closeAdapterBounded(pluginId, beanName, adapter)
+        } finally {
+            if (connection != null) {
+                try {
+                    connection.close()
+                } catch (error: Throwable) {
+                    logger.warn(
+                        "Adapter connection close failed, pluginId={}, bean={}, reason={}",
+                        pluginId,
+                        beanName,
+                        error.message ?: error.javaClass.simpleName,
+                        error,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun closeAdapterBounded(pluginId: String, beanName: String, adapter: BotAdapter) {
+        val completed = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        val closer = Thread.ofVirtual().name("adapter-close-$pluginId-$beanName").start {
             try {
                 adapter.close()
             } catch (error: Throwable) {
-                logger.warn(
-                    "Adapter close failed, pluginId={}, bean={}, reason={}",
-                    pluginId,
-                    beanName,
-                    error.message ?: error.javaClass.simpleName,
-                    error,
-                )
+                failure.set(error)
+            } finally {
+                completed.countDown()
             }
         }
-        if (connection != null) {
-            try {
-                connection.close()
-            } catch (error: Throwable) {
-                logger.warn(
-                    "Adapter connection close failed, pluginId={}, bean={}, reason={}",
-                    pluginId,
-                    beanName,
-                    error.message ?: error.javaClass.simpleName,
-                    error,
-                )
-            }
+        if (!completed.await(closeTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
+            closer.interrupt()
+            logger.warn(
+                "Adapter close timed out after {} ms; connection and lease will still be released: " +
+                    "pluginId={}, bean={}",
+                closeTimeout.toMillis(),
+                pluginId,
+                beanName,
+            )
+            return
+        }
+        failure.get()?.let { error ->
+            logger.warn(
+                "Adapter close failed, pluginId={}, bean={}, reason={}",
+                pluginId,
+                beanName,
+                error.message ?: error.javaClass.simpleName,
+                error,
+            )
         }
     }
 

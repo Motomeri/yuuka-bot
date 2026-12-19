@@ -3,6 +3,7 @@ package io.github.motomeri.yuukabot.core.plugin
 import io.github.motomeri.yuukabot.api.config.ConfigChangedEvent
 import io.github.motomeri.yuukabot.api.config.ConfigDiff
 import io.github.motomeri.yuukabot.api.config.PluginConfig
+import io.github.motomeri.yuukabot.api.config.ConfigSnapshot
 import io.github.motomeri.yuukabot.api.management.ConfigReloadReport
 import io.github.motomeri.yuukabot.sdk.plugin.ConfigView
 import tools.jackson.core.JacksonException
@@ -62,23 +63,19 @@ internal class MutablePluginConfig<T : Any>(
     override val pluginId: String,
     private val initialRevision: Long,
 ) : PluginConfig<T> {
-    private data class Snapshot<T : Any>(val value: T, val revision: Long)
-
     @Volatile
-    private var snapshot: Snapshot<T>? = null
-
-    override val revision: Long get() = snapshot?.revision ?: initialRevision
+    private var snapshot: ConfigSnapshot<T>? = null
 
     fun initialize(value: T, revision: Long) {
-        snapshot = Snapshot(value, revision)
+        snapshot = ConfigSnapshot(value, revision)
     }
 
     fun replace(value: T, revision: Long) {
-        snapshot = Snapshot(value, revision)
+        snapshot = ConfigSnapshot(value, revision)
     }
 
-    override fun current(): T =
-        snapshot?.value ?: throw IllegalStateException("Plugin config is not bound: $pluginId")
+    override fun snapshot(): ConfigSnapshot<T> =
+        snapshot ?: throw IllegalStateException("Plugin config is not bound: $pluginId")
 }
 
 /**
@@ -131,7 +128,7 @@ private class RawPluginConfig(
     override val revision: Long,
     private val value: Map<String, Any?>,
 ) : PluginConfig<Map<String, Any?>> {
-    override fun current(): Map<String, Any?> = value
+    override fun snapshot(): ConfigSnapshot<Map<String, Any?>> = ConfigSnapshot(value, revision)
 }
 
 private class ActivePluginConfig(
@@ -522,6 +519,7 @@ internal class PluginConfigManager(
                     )
 
                 else -> {
+                    if (value.javaClass.isRecord) return freezeRecord(value, visited)
                     if (isImmutableJdkValue(value.javaClass)) return value
                     if (isOpaquePlatformType(value.javaClass)) {
                         throw ConfigBindingException(
@@ -540,6 +538,16 @@ internal class PluginConfigManager(
                     while (type != null && type != Any::class.java) {
                         for (field in type.declaredFields) {
                             if (Modifier.isStatic(field.modifiers) || field.isSynthetic) continue
+                            if (!Modifier.isFinal(field.modifiers)) {
+                                throw ConfigBindingException(
+                                    listOf(
+                                        ConfigFieldError(
+                                            "$.${field.name}",
+                                            "mutable configuration field is not allowed: ${type.name}.${field.name}",
+                                        ),
+                                    ),
+                                )
+                            }
                             if (!field.trySetAccessible()) {
                                 throw ConfigBindingException(
                                     listOf(
@@ -581,12 +589,46 @@ internal class PluginConfigManager(
                 type == java.net.URI::class.java ||
                 type == java.util.Locale::class.java ||
                 type == java.util.Currency::class.java ||
+                type == java.io.File::class.java ||
+                java.nio.charset.Charset::class.java.isAssignableFrom(type) ||
+                type == java.util.regex.Pattern::class.java ||
                 java.nio.file.Path::class.java.isAssignableFrom(type)
 
         private fun isOpaquePlatformType(type: Class<*>): Boolean {
             val name = type.name
             return name.startsWith("java.") || name.startsWith("javax.") ||
                 name.startsWith("kotlin.") || name.startsWith("kotlinx.")
+        }
+
+        private fun freezeRecord(value: Any, visited: IdentityHashMap<Any, Any>): Any {
+            val type = value.javaClass
+            val components = type.recordComponents
+            val arguments = arrayOfNulls<Any?>(components.size)
+            for ((index, component) in components.withIndex()) {
+                component.accessor.trySetAccessible()
+                val original = try {
+                    component.accessor.invoke(value)
+                } catch (error: Exception) {
+                    throw ConfigBindingException(
+                        listOf(ConfigFieldError("$.${component.name}", "cannot read record component: ${error.message}")),
+                    )
+                }
+                arguments[index] = freezeValue(original, visited)
+            }
+            return try {
+                val constructor = type.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
+                constructor.trySetAccessible()
+                constructor.newInstance(*arguments)
+            } catch (error: Exception) {
+                throw ConfigBindingException(
+                    listOf(
+                        ConfigFieldError(
+                            "$",
+                            "cannot freeze immutable record ${type.name}: ${error.cause?.message ?: error.message}",
+                        ),
+                    ),
+                )
+            }
         }
     }
 

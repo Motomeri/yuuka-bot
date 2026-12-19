@@ -12,7 +12,10 @@ import org.springframework.http.MediaType
 import org.springframework.stereotype.Component
 import org.springframework.web.filter.OncePerRequestFilter
 import tools.jackson.databind.json.JsonMapper
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.nio.charset.CodingErrorAction
 
 /**
  * 宿主统一认证、CSRF 与路径策略过滤器.
@@ -121,6 +124,12 @@ internal class HostAuthFilter(
         }
         request.setAttribute(ATTRIBUTE_AUTH_MODE, if (authenticatedViaBearer) "bearer" else "session")
         filterChain.doFilter(request, response)
+        if (session != null && refreshCookies &&
+            response.getHeaders(HttpHeaders.SET_COOKIE).any { it.startsWith("${HostAuthCookies.SESSION}=${session.id}") }
+        ) {
+            // 只有 CSRF 已通过且下游没有重置该 Set-Cookie 才提交刷新额度.
+            authService.markCookiesIssued(session)
+        }
     }
 
     private fun rejectAuthentication(
@@ -172,10 +181,10 @@ internal class HostAuthFilter(
         method !in setOf("GET", "HEAD", "OPTIONS", "TRACE")
 
     /**
-     * 返回拒绝歧义路径后的唯一规范路径; 无法安全解释时返回 null.
+     * 严格百分号解码一次并返回与 MVC 同形的路径; 非法编码或歧义分隔符返回 null.
      *
-     * 不接受百分号编码、矩阵参数分隔符、反斜杠、控制字符、重复斜杠或 `.`/`..` 段,
-     * 因而不会出现"过滤器看到的前缀"与"Spring MVC 解码后映射"不同的情况.
+     * 中文/空格等合法 UTF-8 编码允许通过; 编码的斜杠、反斜杠、控制字符、分号与解码后
+     * 的 `.`/`..` 段仍拒绝. 不删除尾部斜杠, 使公开白名单与 MVC 实际匹配一致.
      */
     private fun canonicalPath(request: HttpServletRequest): String? {
         val raw = request.requestURI ?: return null
@@ -184,16 +193,51 @@ internal class HostAuthFilter(
         if (context.isNotEmpty() && raw != context && !raw.startsWith("$context/")) return null
         val withoutContext = if (context.isNotEmpty()) raw.removePrefix(context) else raw
         val path = withoutContext.ifEmpty { "/" }
-        if (path.any { character ->
-                character.code < 0x20 || character.code == 0x7f ||
-                    character == '\\' || character == ';' || character == '%'
-            }
-        ) {
+        if (path.any { it.code < 0x20 || it.code == 0x7f || it == '\\' || it == ';' }) return null
+        if (path.contains("//")) return null
+        val decoded = decodePercentEncodedOnce(path) ?: return null
+        if (decoded.any { it.code < 0x20 || it.code == 0x7f || it == '\\' || it == ';' || it == '?' || it == '#' }) {
             return null
         }
-        if (path.contains("//")) return null
-        if (path.split('/').any { it == "." || it == ".." }) return null
-        return if (path.length > 1 && path.endsWith('/')) path.dropLast(1) else path
+        if (decoded.contains("//")) return null
+        if (decoded.split('/').any { it == "." || it == ".." }) return null
+        return decoded
+    }
+
+    private fun decodePercentEncodedOnce(raw: String): String? {
+        val output = StringBuilder()
+        var index = 0
+        while (index < raw.length) {
+            val character = raw[index]
+            if (character != '%') {
+                output.append(character)
+                index++
+                continue
+            }
+            val bytes = ByteArrayOutputStream()
+            while (index < raw.length && raw[index] == '%') {
+                if (index + 2 >= raw.length) return null
+                val high = raw[index + 1].digitToIntOrNull(16) ?: return null
+                val low = raw[index + 2].digitToIntOrNull(16) ?: return null
+                val value = (high shl 4) or low
+                // 编码分隔符或控制字符属于路径歧义载体, 解码前直接拒绝.
+                if (value == 0x2f || value == 0x5c || value == 0x3b || value < 0x20 || value == 0x7f) {
+                    return null
+                }
+                bytes.write(value)
+                index += 3
+            }
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val decoded = try {
+                decoder.decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                return null
+            }
+            output.append(decoded)
+        }
+        return output.toString()
     }
 
     private fun writeProblem(

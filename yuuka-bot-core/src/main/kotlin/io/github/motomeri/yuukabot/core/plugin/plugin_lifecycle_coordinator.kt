@@ -598,9 +598,7 @@ internal class PluginLifecycleCoordinator(
                     else -> error.message ?: error.javaClass.simpleName
                 }
                 markFailed(record, stage, reason)
-                if (error is VirtualMachineError) {
-                    throw error
-                }
+                error.findVirtualMachineError()?.let { throw it }
                 false
             } finally {
                 publishViews()

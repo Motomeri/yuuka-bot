@@ -114,9 +114,7 @@ internal class PluginSpringBridge(
                     error.message ?: error.javaClass.simpleName,
                     error,
                 )
-                if (error is VirtualMachineError) {
-                    throw error
-                }
+                error.findVirtualMachineError()?.let { throw it }
                 throw IllegalStateException(
                     "Plugin start failed at bridge stage (${runtime.pluginId}): ${error.message}",
                     error,

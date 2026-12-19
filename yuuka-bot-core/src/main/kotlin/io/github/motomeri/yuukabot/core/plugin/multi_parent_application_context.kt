@@ -85,24 +85,27 @@ internal class MultiParentApplicationContext(
     }
 
     override fun <T : Any> getBeanProvider(requiredType: Class<T>): ObjectProvider<T> =
-        FacadeObjectProvider(ResolvableType.forClass(requiredType))
+        FacadeObjectProvider(ResolvableType.forClass(requiredType), allowEagerInit = true)
 
     override fun <T : Any> getBeanProvider(
         requiredType: Class<T>,
         allowEagerInit: Boolean,
-    ): ObjectProvider<T> = FacadeObjectProvider(ResolvableType.forClass(requiredType))
+    ): ObjectProvider<T> = FacadeObjectProvider(ResolvableType.forClass(requiredType), allowEagerInit)
 
     override fun <T : Any> getBeanProvider(requiredType: ResolvableType): ObjectProvider<T> =
-        FacadeObjectProvider(requiredType)
+        FacadeObjectProvider(requiredType, allowEagerInit = true)
 
     override fun <T : Any> getBeanProvider(
         requiredType: ResolvableType,
         allowEagerInit: Boolean,
-    ): ObjectProvider<T> = FacadeObjectProvider(requiredType)
+    ): ObjectProvider<T> = FacadeObjectProvider(requiredType, allowEagerInit)
 
     override fun <T : Any> getBeanProvider(
         requiredType: ParameterizedTypeReference<T>,
-    ): ObjectProvider<T> = FacadeObjectProvider(ResolvableType.forType(requiredType.type))
+    ): ObjectProvider<T> = FacadeObjectProvider(
+        ResolvableType.forType(requiredType.type),
+        allowEagerInit = true,
+    )
 
     override fun getBeanNamesForType(type: Class<*>?): Array<String> =
         beanNamesForType(ResolvableType.forClass(type))
@@ -268,6 +271,7 @@ internal class MultiParentApplicationContext(
      */
     private inner class FacadeObjectProvider<T : Any>(
         private val requiredType: ResolvableType,
+        private val allowEagerInit: Boolean,
     ) : ObjectProvider<T> {
 
         override fun getObject(): T = firstProvider().getObject()
@@ -300,7 +304,7 @@ internal class MultiParentApplicationContext(
 
         private fun firstProvider(): ObjectProvider<T> {
             for (context in orderedContexts()) {
-                if (localNames(context, requiredType).isNotEmpty()) {
+                if (localNames(context, requiredType, allowEagerInit = allowEagerInit).isNotEmpty()) {
                     return context.localFactory.getBeanProvider(requiredType)
                 }
             }
@@ -311,7 +315,7 @@ internal class MultiParentApplicationContext(
             val result = mutableListOf<T>()
             for (context in orderedContexts()) {
                 val provider: ObjectProvider<T> =
-                    context.localFactory.getBeanProvider<T>(requiredType)
+                    context.localFactory.getBeanProvider<T>(requiredType, allowEagerInit)
                 result += provider.stream().toList()
             }
             return result

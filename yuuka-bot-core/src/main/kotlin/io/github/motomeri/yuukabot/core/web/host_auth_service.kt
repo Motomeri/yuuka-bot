@@ -170,9 +170,17 @@ internal class HostAuthService(
             }
             session.lastAccessMillis.set(now)
             val refresh = now - session.cookieIssuedMillis.get() >= COOKIE_REFRESH.toMillis()
-            if (refresh) session.cookieIssuedMillis.set(now)
             return HostSessionValidation(session, refresh)
         }
+    }
+
+    /**
+     * 在确认本次活动 Cookie 已写入成功响应之后推进刷新时间, 防止 403/重置响应消耗刷新额度.
+     *
+     * @param session 已完成 CSRF 校验且响应仍保留新 Set-Cookie 的会话.
+     */
+    fun markCookiesIssued(session: HostSession) {
+        synchronized(session) { session.cookieIssuedMillis.set(clock.millis()) }
     }
 
     /** 销毁一个会话; 不存在时无害. */

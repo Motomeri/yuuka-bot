@@ -8,10 +8,12 @@ import io.github.motomeri.yuukabot.api.data.NamespacedIdentifier
 import io.github.motomeri.yuukabot.api.event.BotOfflineEvent
 import io.github.motomeri.yuukabot.api.event.BotOnlineEvent
 import io.github.motomeri.yuukabot.api.event.EventBus
+import io.github.motomeri.yuukabot.api.event.BotEvent
 import io.github.motomeri.yuukabot.api.event.MessageEvent
 import org.slf4j.LoggerFactory
 import java.time.Clock
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * 一个在线或离线 Bot 的完整内部绑定.
@@ -47,6 +49,9 @@ internal class BotRegistry(
     private val bindings = LinkedHashMap<BotId, BotBinding>()
     private val pluginLeases = LinkedHashMap<BotId, String>()
     private val activeConnections = LinkedHashSet<AdapterConnection>()
+    private val pendingEvents = ArrayDeque<BotEvent>()
+    private val eventDrainLock = ReentrantLock()
+    private var eventDrainerThread: Thread? = null
 
     /**
      * 创建一次适配器连接, 但尚未启动适配器.
@@ -115,7 +120,13 @@ internal class BotRegistry(
         }
 
         val outcome = synchronized(lock) {
-            registerLocked(connection, botId, displayName, capabilities)
+            val result = registerLocked(connection, botId, displayName, capabilities)
+            if (result is RegistrationOutcome.Accepted && result.becameOnline) {
+                pendingEvents.addLast(
+                    BotOnlineEvent(botId = botId, occurredAt = result.info.connectedAt),
+                )
+            }
+            result
         }
 
         when (outcome) {
@@ -129,11 +140,6 @@ internal class BotRegistry(
                     outcome.info.connectionId,
                     outcome.info.connectedAt,
                 )
-                if (outcome.becameOnline) {
-                    eventBus.publish(
-                        BotOnlineEvent(botId = botId, occurredAt = outcome.info.connectedAt),
-                    )
-                }
             }
 
             is RegistrationOutcome.Rejected -> {
@@ -156,6 +162,7 @@ internal class BotRegistry(
                 }
             }
         }
+        if (outcome is RegistrationOutcome.Accepted) drainEvents()
     }
 
     /**
@@ -166,7 +173,9 @@ internal class BotRegistry(
      */
     fun unregisterBot(connection: AdapterConnection, botId: BotId) {
         val result = synchronized(lock) {
-            unregisterLocked(connection, botId)
+            val outcome = unregisterLocked(connection, botId)
+            outcome.offlineEvent?.let(pendingEvents::addLast)
+            outcome
         }
 
         result.warning?.let { warning ->
@@ -186,8 +195,8 @@ internal class BotRegistry(
                 connection.connectionId,
                 event.occurredAt,
             )
-            eventBus.publish(event)
         }
+        if (result.offlineEvent != null) drainEvents()
     }
 
     /**
@@ -211,7 +220,6 @@ internal class BotRegistry(
                 if (!binding.belongsTo(connection)) {
                     continue
                 }
-
                 if (binding.info.online) {
                     offlineEvents += BotOfflineEvent(
                         botId = botId,
@@ -221,6 +229,7 @@ internal class BotRegistry(
                 }
                 iterator.remove()
             }
+            pendingEvents.addAll(offlineEvents)
         }
 
         offlineEvents.forEach { event ->
@@ -232,7 +241,33 @@ internal class BotRegistry(
                 event.reason,
                 event.occurredAt,
             )
-            eventBus.publish(event)
+        }
+        if (offlineEvents.isNotEmpty()) drainEvents()
+    }
+
+    /**
+     * 单一线程排空有序事件队列; 事件监听器重入产生的新事件由当前 drainer 继续按序发布.
+     *
+     * 事件在状态锁内按状态转换顺序入队, 锁外由唯一 drainer 发布, 避免并发上下线事件乱序
+     * 同时不让同步监听器回调在注册表状态锁内执行导致死锁.
+     */
+    private fun drainEvents() {
+        if (eventDrainerThread === Thread.currentThread()) return
+        eventDrainLock.lock()
+        try {
+            if (eventDrainerThread === Thread.currentThread()) return
+            eventDrainerThread = Thread.currentThread()
+            while (true) {
+                val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
+                try {
+                    eventBus.publish(event)
+                } catch (error: Throwable) {
+                    logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
+                }
+            }
+        } finally {
+            eventDrainerThread = null
+            eventDrainLock.unlock()
         }
     }
 

@@ -5,6 +5,19 @@ import io.github.motomeri.yuukabot.api.event.CommonEventTypes
 import java.time.Instant
 
 /**
+ * 同一次发布中绑定的配置值与全局 revision.
+ *
+ * 调用方只取一次快照即可保证值与 revision 对应, 不会在并发重载时拼出新旧混合状态.
+ *
+ * @property value 已深冻结的配置值.
+ * @property revision 与该值同时发布的全局配置 revision.
+ */
+data class ConfigSnapshot<out T : Any>(
+    val value: T,
+    val revision: Long,
+)
+
+/**
  * 一个插件配置的只读快照持有器.
  *
  * 宿主在每次成功重载时整体替换快照, 不修改旧实例. 插件应在单次业务执行开始时调用一次
@@ -15,15 +28,18 @@ import java.time.Instant
 interface PluginConfig<T : Any> {
     val pluginId: String
 
-    /** 每次成功重载全部配置后递增的全局 revision. */
-    val revision: Long
+    /** 返回值与 revision 不可分割的当前快照. */
+    fun snapshot(): ConfigSnapshot<T>
+
+    /** 每次成功重载全部配置后递增的全局 revision; 兼容便捷属性, 如需值与版本配对请用 [snapshot]. */
+    val revision: Long get() = snapshot().revision
 
     /**
      * 返回当前已冻结的配置实例.
      *
      * @return 该插件当前生效的配置快照.
      */
-    fun current(): T
+    fun current(): T = snapshot().value
 }
 
 /**

@@ -1,6 +1,7 @@
 package io.github.motomeri.yuukabot.core.web
 
 import io.github.motomeri.yuukabot.core.boot.HostRuntimeProperties
+import io.github.motomeri.yuukabot.core.boot.HostBooleanSetting
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
@@ -19,12 +20,16 @@ import org.springframework.web.filter.OncePerRequestFilter
  * @param environment 已注入宿主配置属性的环境.
  */
 internal class HostSecuritySettings(environment: Environment) {
-    val consoleEnabled: Boolean = environment
-        .getProperty(HostRuntimeProperties.CONSOLE_ENABLED, "true")
-        .toBooleanStrictOrNull() ?: true
-    val cookieSecure: Boolean = environment
-        .getProperty(HostRuntimeProperties.AUTH_COOKIE_SECURE, "false")
-        .toBooleanStrictOrNull() ?: false
+    val consoleEnabled: Boolean = HostBooleanSetting.parse(
+        environment.getProperty(HostRuntimeProperties.CONSOLE_ENABLED),
+        HostRuntimeProperties.CONSOLE_ENABLED,
+        true,
+    )
+    val cookieSecure: Boolean = HostBooleanSetting.parse(
+        environment.getProperty(HostRuntimeProperties.AUTH_COOKIE_SECURE),
+        HostRuntimeProperties.AUTH_COOKIE_SECURE,
+        false,
+    )
 }
 
 /**

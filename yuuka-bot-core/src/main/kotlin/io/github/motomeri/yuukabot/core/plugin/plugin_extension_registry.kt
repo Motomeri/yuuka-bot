@@ -62,7 +62,11 @@ internal class PluginScope(
     /** 停止新调度与路由准入并等待在途任务; 超时计入告警. */
     fun quiesce(timeout: Duration): List<String> {
         val warnings = mutableListOf<String>()
+        eventBus.beginQuiesce()
         scheduler.beginQuiesce()
+        if (!eventBus.awaitIdle(timeout)) {
+            warnings += "plugin $pluginId still has in-flight event listener invocation(s)"
+        }
         if (!scheduler.awaitIdle(timeout)) {
             warnings += "plugin $pluginId still has ${scheduler.activeTaskCount} active scheduled task(s)"
         }

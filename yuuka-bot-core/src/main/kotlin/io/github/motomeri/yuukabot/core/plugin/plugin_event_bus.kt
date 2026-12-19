@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,14 +34,25 @@ internal class ScopedEventBus(
     private val localBus: EventBusImpl,
     private val register: (Subscription) -> Subscription = { it },
 ) : EventBus {
+    private val stateLock = Any()
+    private var accepting = true
+    private var inFlight = 0
 
     override fun <T : BotEvent> subscribe(
         type: Class<T>,
         priority: Int,
         listener: EventListener<T>,
     ): Subscription {
-        val local = localBus.subscribe(type, priority, listener)
-        val global = globalBus.subscribe(type, priority, listener)
+        val gated = EventListener<T> { event ->
+            val release = tryEnter() ?: return@EventListener
+            try {
+                listener.onEvent(event)
+            } finally {
+                release()
+            }
+        }
+        val local = localBus.subscribe(type, priority, gated)
+        val global = globalBus.subscribe(type, priority, gated)
         val combined = object : Subscription {
             override fun close() {
                 local.close()
@@ -58,6 +70,34 @@ internal class ScopedEventBus(
     fun publishPrivate(event: BotEvent) {
         localBus.publish(event)
     }
+
+    /** 停止受理新监听回调; 已开始执行的同步回调由 [awaitIdle] 等待. */
+    fun beginQuiesce() {
+        synchronized(stateLock) { accepting = false }
+    }
+
+    /** 等待已开始的同步监听回调全部返回; 超时返回 false. */
+    fun awaitIdle(timeout: Duration): Boolean {
+        val deadline = System.nanoTime() + timeout.toNanos()
+        while (synchronized(stateLock) { inFlight } > 0) {
+            if (System.nanoTime() >= deadline) return false
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
+        }
+        return true
+    }
+
+    private fun tryEnter(): (() -> Unit)? {
+        synchronized(stateLock) {
+            if (!accepting) return null
+            inFlight++
+        }
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                synchronized(stateLock) { inFlight-- }
+            }
+        }
+    }
 }
 
 /**
@@ -70,6 +110,9 @@ internal class ScopedEventBus(
  */
 internal class PluginSchedulerImpl(
     val pluginId: String,
+    private val executor: java.util.concurrent.ExecutorService = Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("$pluginId-vt-", 0).factory(),
+    ),
 ) : PluginScheduler {
 
     private val stateLock = Any()
@@ -77,9 +120,6 @@ internal class PluginSchedulerImpl(
     private var closed = false
     private var activeTasks = 0
     private val serialChains = ConcurrentHashMap<Any, CompletableFuture<Void>>()
-    private val executor = Executors.newThreadPerTaskExecutor(
-        Thread.ofVirtual().name("$pluginId-vt-", 0).factory(),
-    )
     private val timer = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread.ofPlatform().daemon(true).name("$pluginId-timer").unstarted(runnable)
     }
@@ -107,14 +147,31 @@ internal class PluginSchedulerImpl(
 
     override fun <T> submit(task: () -> T): Future<T> {
         val release = requireTicket()
+        val started = AtomicBoolean(false)
+        val future = object : FutureTask<T>(Callable {
+            try {
+                task()
+            } finally {
+                release()
+            }
+        }) {
+            override fun run() {
+                if (isCancelled) return
+                started.set(true)
+                super.run()
+            }
+
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+                val cancelled = super.cancel(mayInterruptIfRunning)
+                // 未开始的任务被取消后 Callable 永不执行, 必须在取消成功时释放准入名额;
+                // 已开始的任务仍由任务体 finally 在真正退出后释放, 不能提前扣减.
+                if (cancelled && !started.get()) release()
+                return cancelled
+            }
+        }
         try {
-            return executor.submit(Callable {
-                try {
-                    task()
-                } finally {
-                    release()
-                }
-            })
+            executor.execute(future)
+            return future
         } catch (error: RejectedExecutionException) {
             release()
             throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
