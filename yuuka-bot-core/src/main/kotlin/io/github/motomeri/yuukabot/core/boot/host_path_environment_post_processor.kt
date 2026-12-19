@@ -67,9 +67,14 @@ class HostPathEnvironmentPostProcessor : EnvironmentPostProcessor, Ordered {
         val tokenEnv = hostConfig.tokenEnv
         val tokenFromEnvironment = environment.getProperty(tokenEnv)?.takeIf { it.isNotBlank() }
         val configuredToken = hostConfig.token?.takeIf { it.isNotBlank() }
-        if (!isLoopback(hostConfig.address) && tokenFromEnvironment == null && configuredToken == null) {
+        val explicitToken = tokenFromEnvironment
+            ?: environment.getProperty(HostRuntimeProperties.AUTH_TOKEN)?.takeIf { it.isNotBlank() }
+            ?: configuredToken
+        val effectiveAddress = environment.getProperty("server.address")?.takeIf { it.isNotBlank() }
+            ?: hostConfig.address
+        if (!isLoopback(effectiveAddress) && explicitToken == null) {
             throw IllegalStateException(
-                "Refusing to bind non-loopback address ${hostConfig.address} without an explicit " +
+                "Refusing to bind non-loopback effective address $effectiveAddress without an explicit " +
                     "management token; set $tokenEnv or auth.token in config/yuuka-bot.json",
             )
         }
@@ -90,11 +95,16 @@ class HostPathEnvironmentPostProcessor : EnvironmentPostProcessor, Ordered {
             HostRuntimeProperties.PLUGINS_DIRECTORY to pluginsDirectory.toString(),
             HostRuntimeProperties.DATA_DIRECTORY to dataDirectory.toString(),
             HostRuntimeProperties.AUTH_TOKEN_ENV to tokenEnv,
-            HostRuntimeProperties.CONSOLE_ENABLED to hostConfig.consoleEnabled.toString(),
             "logging.file.name" to paths.logsDirectory.resolve(LOG_FILE_NAME).toString(),
         )
+        if (environment.getProperty(HostRuntimeProperties.CONSOLE_ENABLED) == null) {
+            properties[HostRuntimeProperties.CONSOLE_ENABLED] = hostConfig.consoleEnabled.toString()
+        }
         if (configuredToken != null) {
             properties[HostRuntimeProperties.AUTH_TOKEN] = configuredToken
+        }
+        if (hostConfig.cookieSecure) {
+            properties[HostRuntimeProperties.AUTH_COOKIE_SECURE] = "true"
         }
         if (environment.getProperty("server.port") == null) {
             properties["server.port"] = hostConfig.port.toString()
@@ -147,13 +157,23 @@ class HostPathEnvironmentPostProcessor : EnvironmentPostProcessor, Ordered {
         val tokenEnv = auth?.let { optionalText(it, "tokenEnv", path) } ?: "YUUKA_AUTH_TOKEN"
         if (tokenEnv.isBlank()) throw IllegalStateException("auth.tokenEnv must not be blank")
         val token = auth?.let { optionalText(it, "token", path) }
+        val cookieSecure = auth?.let { optionalBoolean(it, "cookieSecure", path) } ?: false
         val pluginsDirectory = plugins?.let { optionalText(it, "directory", path) } ?: "plugins"
         if (pluginsDirectory.isBlank() || Path.of(pluginsDirectory).isAbsolute) {
             throw IllegalStateException("plugins.directory must be a non-blank relative path")
         }
         val consoleEnabled = console?.let { optionalBoolean(it, "enabled", path) } ?: true
         val logLevel = logging?.let { optionalText(it, "level", path) } ?: "INFO"
-        return HostConfig(address, port, tokenEnv, token, pluginsDirectory, consoleEnabled, logLevel)
+        return HostConfig(
+            address,
+            port,
+            tokenEnv,
+            token,
+            cookieSecure,
+            pluginsDirectory,
+            consoleEnabled,
+            logLevel,
+        )
     }
 
     private fun optionalObject(root: ObjectNode, field: String, path: Path): ObjectNode? {
@@ -181,14 +201,18 @@ class HostPathEnvironmentPostProcessor : EnvironmentPostProcessor, Ordered {
         return value.booleanValue()
     }
 
-    private fun isLoopback(address: String): Boolean =
-        address == "127.0.0.1" || address == "::1" || address.equals("localhost", ignoreCase = true)
+    private fun isLoopback(address: String): Boolean {
+        val normalized = address.removePrefix("[").removeSuffix("]")
+        return normalized == "127.0.0.1" || normalized == "::1" ||
+            normalized.equals("localhost", ignoreCase = true)
+    }
 
     private data class HostConfig(
         val address: String = "127.0.0.1",
         val port: Int = 8080,
         val tokenEnv: String = "YUUKA_AUTH_TOKEN",
         val token: String? = null,
+        val cookieSecure: Boolean = false,
         val pluginsDirectory: String = "plugins",
         val consoleEnabled: Boolean = true,
         val logLevel: String = "INFO",

@@ -116,11 +116,23 @@ internal class PluginCatalog(
         for ((id, old) in oldRecords) {
             if (!old.runtimeLoaded) continue
             newRecords[id] = old
-            val candidate = validById[id]?.firstOrNull()
+            val candidates = validById[id].orEmpty()
+            val candidate = candidates.firstOrNull()
             when {
                 candidate == null -> {
                     newErrors[id] = "JAR is missing or invalid for loaded plugin '$id'; restore it " +
                         "before unload or reload"
+                }
+
+                candidates.size > 1 -> {
+                    newErrors[id] = "duplicate plugin id '$id' in JARs: " +
+                        candidates.joinToString { it.path.fileName.toString() }
+                    if (candidate.path.toAbsolutePath().normalize() !=
+                        old.path.toAbsolutePath().normalize() ||
+                        candidate.fingerprint != old.fingerprint
+                    ) {
+                        pendingReload += id
+                    }
                 }
 
                 candidate.path.toAbsolutePath().normalize() != old.path.toAbsolutePath().normalize() ||
@@ -443,7 +455,7 @@ internal class PluginCatalog(
         }
 
     private fun initialConfigState(metadata: PluginMetadata): String =
-        if (metadata.configClass != null) "DECLARED" else "NONE"
+        if (metadata.configClass != null) "DECLARED" else "RAW"
 
     /** 返回供 HTTP 查询的不可变插件快照, 顺序与发现顺序一致. */
     fun views(): List<PluginView> = recordMap.values.map { record ->

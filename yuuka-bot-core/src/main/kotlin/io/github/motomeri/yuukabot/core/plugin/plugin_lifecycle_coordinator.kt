@@ -7,6 +7,7 @@ import io.github.motomeri.yuukabot.api.management.PluginState
 import io.github.motomeri.yuukabot.api.management.PluginView
 import io.github.motomeri.yuukabot.api.management.ConfigReloadReport
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
+import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.sdk.plugin.AbstractYuukaPlugin
 import io.github.motomeri.yuukabot.sdk.plugin.PluginRuntimeContext
@@ -83,6 +84,7 @@ internal class PluginLifecycleCoordinator(
     messageSegments: MessageSegmentsImpl,
     globalEventBus: EventBusImpl,
     private val configManager: PluginConfigManager,
+    private val adapterSupervisor: AdapterSupervisor,
     private val clock: Clock = Clock.systemUTC(),
     private val settings: PluginLifecycleSettings = PluginLifecycleSettings(),
 ) : SmartLifecycle, AutoCloseable {
@@ -95,7 +97,13 @@ internal class PluginLifecycleCoordinator(
     private val webRegistry = PluginWebRegistry()
     private val extensions = PluginExtensionRegistry(globalEventBus, webRegistry)
     private val manager = YuukaPluginManager(pluginsDirectory)
-    private val bridge = PluginSpringBridge(hostContext, botBus, messageSegments, extensions)
+    private val bridge = PluginSpringBridge(
+        hostContext,
+        botBus,
+        messageSegments,
+        extensions,
+        adapterSupervisor,
+    )
     private val leakDetector = PluginLeakDetector(
         clock = clock,
         checkDelays = settings.leakDelays,
@@ -492,6 +500,7 @@ internal class PluginLifecycleCoordinator(
         val metadata = record.metadata
         var plugin: AbstractYuukaPlugin? = null
         var classLoader: ClassLoader? = null
+        var startAttempted = false
         return withPluginMdc(id) {
             try {
                 if (record.runtimeLoaded) {
@@ -531,8 +540,7 @@ internal class PluginLifecycleCoordinator(
                 val preparedConfig = configManager.prepare(metadata, classLoader)
                 record.configState = when {
                     preparedConfig.typed != null -> "DECLARED"
-                    preparedConfig.rawView != null -> "RAW"
-                    else -> "NONE"
+                    else -> "RAW"
                 }
                 bridge.registerMetadata(metadata)
                 val runtime = PluginRuntimeContext(
@@ -549,6 +557,7 @@ internal class PluginLifecycleCoordinator(
                 )
                 bridge.attach(plugin, runtime)
                 publishViews()
+                startAttempted = true
                 val finalState = withPluginTccl(classLoader) {
                     manager.startPlugin(id)
                 }
@@ -581,13 +590,17 @@ internal class PluginLifecycleCoordinator(
                     error.errors.joinToString("; ") { "${it.path}: ${it.message}" },
                 )
                 false
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 cleanupFailedLoad(record, classLoader)
-                markFailed(record, "LOAD", error.message ?: error.javaClass.simpleName)
-                false
-            } catch (error: LinkageError) {
-                cleanupFailedLoad(record, classLoader)
-                markFailed(record, "LOAD", "linkage error: ${error.message ?: error.javaClass.simpleName}")
+                val stage = if (startAttempted) "START" else "LOAD"
+                val reason = when (error) {
+                    is LinkageError -> "linkage error: ${error.message ?: error.javaClass.simpleName}"
+                    else -> error.message ?: error.javaClass.simpleName
+                }
+                markFailed(record, stage, reason)
+                if (error is VirtualMachineError) {
+                    throw error
+                }
                 false
             } finally {
                 publishViews()
@@ -599,13 +612,18 @@ internal class PluginLifecycleCoordinator(
         val id = record.metadata.id
         configManager.deactivate(id)
         extensions.revoke(id)
-        val wrapper = manager.getPlugin(id)
-        val plugin = wrapper?.plugin as? AbstractYuukaPlugin
-        if (plugin != null) {
-            bridge.discard(plugin)
+        bridge.discardByPluginId(id)
+        try {
+            runCatching { manager.unloadPluginOnly(id) }.onFailure { error ->
+                logger.warn(
+                    "PF4J cleanup after failed load reported an error: id={}, reason={}",
+                    id,
+                    error.message ?: error.javaClass.simpleName,
+                )
+            }
+        } finally {
+            record.runtimeLoaded = false
         }
-        runCatching { manager.unloadPluginOnly(id) }
-        record.runtimeLoaded = false
     }
 
     private fun withPluginTccl(loader: ClassLoader, block: () -> org.pf4j.PluginState): org.pf4j.PluginState {
@@ -629,6 +647,16 @@ internal class PluginLifecycleCoordinator(
         ) {
             report.skipped[id] = "not loaded"
             publishViews()
+            return
+        }
+        if (!record.runtimeLoaded && record.state == PluginState.FAILED) {
+            // 失败启动已在回滚中释放 PF4J/容器; 显式卸载把宿主记录推进到 UNLOADED.
+            record.state = PluginState.UNLOADED
+            record.failureStage = null
+            record.failureReason = null
+            record.startedAt = null
+            report.skipped[id] = "failed instance was already cleaned up; marked unloaded"
+            report.unloaded += id
             return
         }
         val subtree = catalog.loadedSubtree(id).filterTo(linkedSetOf()) {
@@ -726,14 +754,13 @@ internal class PluginLifecycleCoordinator(
                         Thread.currentThread().contextClassLoader = previous
                     }
                 }
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 report.warnings += "Plugin $id stop raised: ${error.message}"
                 logger.warn("Plugin stop failed, continuing unload: id={}", id, error)
             }
             configManager.deactivate(id)
             extensions.revoke(id)
-            val wrapperPlugin = manager.getPlugin(id)?.plugin as? AbstractYuukaPlugin
-            if (wrapperPlugin != null) bridge.discard(wrapperPlugin)
+            bridge.discardByPluginId(id)
             runCatching { manager.unloadPluginOnly(id) }.onFailure { error ->
                 logger.warn("PF4J unload reported an error: id={}, reason={}", id, error.message)
             }
@@ -742,7 +769,7 @@ internal class PluginLifecycleCoordinator(
             record.startedAt = null
             record.failureStage = null
             record.failureReason = null
-            record.configState = if (record.metadata.configClass != null) "DECLARED" else "NONE"
+            record.configState = if (record.metadata.configClass != null) "DECLARED" else "RAW"
             report.unloaded += id
             logger.info("Plugin unloaded: id={}, state={}", id, record.state)
             if (scheduleLeakCheck && loader != null && scheduler != null) {
@@ -809,7 +836,12 @@ internal class PluginLifecycleCoordinator(
                     retryAfter = true,
                 )
             }
-            return if (pluginId == null) block() else withPluginMdc(pluginId, block)
+            return try {
+                if (pluginId == null) block() else withPluginMdc(pluginId, block)
+            } finally {
+                // 所有修改目录/记录的操作在成功或异常退出时都发布一致快照.
+                publishViews()
+            }
         } finally {
             lock.unlock()
         }
@@ -830,9 +862,10 @@ internal class PluginLifecycleCoordinator(
                 }
                 publishViews()
                 logger.info("Plugin system stopped: unloaded={}", report.unloaded)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 logger.error("Plugin system shutdown encountered an error", error)
             } finally {
+                publishViews()
                 leakDetector.close()
                 extensions.close()
             }

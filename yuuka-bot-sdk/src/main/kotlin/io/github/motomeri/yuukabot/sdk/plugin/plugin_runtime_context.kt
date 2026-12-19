@@ -20,7 +20,7 @@ import java.nio.file.Path
  * @property scheduler 该插件专属调度器.
  * @property web 该插件的函数式 Web 路由注册入口.
  * @property config 已声明 `config.class` 时的类型化配置持有器, 否则为 null.
- * @property rawConfig 存在有效原始配置来源时的只读 JSON 视图, 否则为 null.
+ * @property rawConfig 该插件始终可用的只读 JSON 视图; 未声明类型化配置且无文件时为空对象.
  */
 class PluginRuntimeContext(
     val pluginId: String,

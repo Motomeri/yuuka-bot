@@ -29,6 +29,18 @@ internal class HostSession(
     val id: String,
     val csrfToken: String,
     val lastAccessMillis: AtomicLong,
+    val cookieIssuedMillis: AtomicLong,
+)
+
+/**
+ * 一次会话校验结果.
+ *
+ * @property session 仍有效的会话.
+ * @property refreshCookies 是否应重发 Cookie 以延续浏览器侧的空闲期限.
+ */
+internal data class HostSessionValidation(
+    val session: HostSession,
+    val refreshCookies: Boolean,
 )
 
 /**
@@ -126,7 +138,8 @@ internal class HostAuthService(
     fun createSession(): HostSession {
         val id = randomToken()
         val csrf = randomToken()
-        val session = HostSession(id, csrf, AtomicLong(clock.millis()))
+        val now = clock.millis()
+        val session = HostSession(id, csrf, AtomicLong(now), AtomicLong(now))
         sessions[id] = session
         return session
     }
@@ -138,6 +151,16 @@ internal class HostAuthService(
      * @return 未过期会话; 不存在或空闲超过 30 分钟时为 null.
      */
     fun validateSession(sessionId: String): HostSession? {
+        return validateSessionForRequest(sessionId)?.session
+    }
+
+    /**
+     * 校验会话, 滑动更新空闲时间, 并在距离上次下发 Cookie 达到刷新阈值时要求重发.
+     *
+     * @param sessionId 会话 Cookie 中的随机标识.
+     * @return 有效会话与是否刷新 Cookie; 无效或过期时为 null.
+     */
+    fun validateSessionForRequest(sessionId: String): HostSessionValidation? {
         val session = sessions[sessionId] ?: return null
         synchronized(session) {
             val now = clock.millis()
@@ -146,7 +169,9 @@ internal class HostAuthService(
                 return null
             }
             session.lastAccessMillis.set(now)
-            return session
+            val refresh = now - session.cookieIssuedMillis.get() >= COOKIE_REFRESH.toMillis()
+            if (refresh) session.cookieIssuedMillis.set(now)
+            return HostSessionValidation(session, refresh)
         }
     }
 
@@ -183,5 +208,6 @@ internal class HostAuthService(
 
     private companion object {
         private val SESSION_IDLE: Duration = Duration.ofMinutes(30)
+        private val COOKIE_REFRESH: Duration = Duration.ofMinutes(5)
     }
 }

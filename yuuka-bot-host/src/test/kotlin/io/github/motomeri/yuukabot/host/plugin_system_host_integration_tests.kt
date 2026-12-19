@@ -181,7 +181,7 @@ class PluginSystemHostIntegrationTests {
         val report = mapper.readTree(reload.contentAsString)
         assertEquals(1, report["revision"].longValue())
         assertEquals(listOf("it-e"), strings(report["changedPlugins"]))
-        assertTrue(strings(report["unchangedPlugins"]).isEmpty())
+        assertEquals(setOf("it-a", "it-b", "it-c", "it-d"), strings(report["unchangedPlugins"]).toSet())
         assertEquals("BOUND", pluginView("it-e")["configState"].asString())
     }
 

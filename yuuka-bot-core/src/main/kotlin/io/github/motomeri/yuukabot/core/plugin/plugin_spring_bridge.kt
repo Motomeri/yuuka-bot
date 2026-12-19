@@ -1,7 +1,9 @@
 package io.github.motomeri.yuukabot.core.plugin
 
 import io.github.motomeri.yuukabot.api.bot.BotBus
+import io.github.motomeri.yuukabot.api.adapter.AdapterProvider
 import io.github.motomeri.yuukabot.api.message.MessageSegmentCodec
+import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.sdk.plugin.AbstractYuukaPlugin
 import io.github.motomeri.yuukabot.sdk.plugin.PluginBridge
@@ -26,12 +28,14 @@ import java.util.concurrent.atomic.AtomicLong
  * @param botBus 宿主全局 Bot 总线.
  * @param messageSegments 宿主消息段服务, 用于动态挂载插件 Codec.
  * @param extensions 插件贡献注册表.
+ * @param adapterSupervisor 受信适配器监督者.
  */
 internal class PluginSpringBridge(
     private val hostContext: ApplicationContext,
     private val botBus: BotBus,
     private val messageSegments: MessageSegmentsImpl,
     private val extensions: PluginExtensionRegistry,
+    private val adapterSupervisor: AdapterSupervisor,
 ) : PluginBridge {
 
     private data class AttachedInstance(
@@ -74,6 +78,7 @@ internal class PluginSpringBridge(
         val scope = extensions.scope(runtime.pluginId)
             ?: throw IllegalStateException("plugin scope is not open: ${runtime.pluginId}")
         var context: AnnotationConfigApplicationContext? = null
+        var startHookInvoked = false
         withPluginMdc(runtime.pluginId) {
             try {
                 val created = buildContext(plugin, runtime, metadata, scope)
@@ -82,16 +87,26 @@ internal class PluginSpringBridge(
                 activeContexts[runtime.pluginId] = created
                 val registrations = collectExtensions(runtime.pluginId, metadata, created, scope)
                 state.codecRegistrations = registrations
+                startHookInvoked = true
                 plugin.invokeOnStartForHost(runtime)
+                val adapterProviders = context.getBeansOfType(AdapterProvider::class.java)
+                adapterSupervisor.start(runtime.pluginId, adapterProviders)
                 logger.info("Plugin started: id={}, version={}", runtime.pluginId, runtime.pluginVersion)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
+                runCatching { adapterSupervisor.stop(runtime.pluginId) }
+                    .onFailure { logger.error("Adapter rollback failed: id={}", runtime.pluginId, it) }
+                if (startHookInvoked) {
+                    runCatching { plugin.invokeOnStopForHost() }
+                }
+                runCatching { extensions.revoke(runtime.pluginId) }
                 state.codecRegistrations.forEach { runCatching { it.close() } }
                 state.codecRegistrations = emptyList()
                 activeContexts.remove(runtime.pluginId)
                 healthContributions.remove(runtime.pluginId)
                 state.context = null
-                if (context != null) {
-                    runCatching { context!!.close() }
+                val created = context
+                if (created != null) {
+                    runCatching { created.close() }
                 }
                 logger.error(
                     "Plugin start transaction failed: id={}, reason={}",
@@ -99,6 +114,9 @@ internal class PluginSpringBridge(
                     error.message ?: error.javaClass.simpleName,
                     error,
                 )
+                if (error is VirtualMachineError) {
+                    throw error
+                }
                 throw IllegalStateException(
                     "Plugin start failed at bridge stage (${runtime.pluginId}): ${error.message}",
                     error,
@@ -115,13 +133,15 @@ internal class PluginSpringBridge(
             state.context = null
             activeContexts.remove(runtime.pluginId)
             healthContributions.remove(runtime.pluginId)
+            runCatching { adapterSupervisor.stop(runtime.pluginId) }
+                .onFailure { logger.error("Adapter stop failed: id={}", runtime.pluginId, it) }
             // 先撤销宿主可追踪副作用, 再执行插件自有资源清理, 最后关闭子容器.
             extensions.revoke(runtime.pluginId)
             state.codecRegistrations.forEach { runCatching { it.close() } }
             state.codecRegistrations = emptyList()
             try {
                 plugin.invokeOnStopForHost()
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 logger.error("Plugin onStop hook failed: id={}", runtime.pluginId, error)
             } finally {
                 runCatching { context.close() }
@@ -134,6 +154,13 @@ internal class PluginSpringBridge(
     /** 启动失败后由协调器撤销桥接状态, 防止后续再次使用同一实例. */
     fun discard(plugin: AbstractYuukaPlugin) {
         synchronized(this) { attached.remove(plugin) }
+    }
+
+    /** 仅按插件 ID 清理桥接状态, 不访问 PF4J 的延迟实例化字段. */
+    fun discardByPluginId(pluginId: String) {
+        synchronized(this) {
+            attached.entries.removeIf { it.value.runtime.pluginId == pluginId }
+        }
     }
 
     private fun buildContext(

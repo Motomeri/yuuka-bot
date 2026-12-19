@@ -1,12 +1,16 @@
 package io.github.motomeri.yuukabot.core.plugin
 
 import org.pf4j.AbstractPluginManager
+import org.pf4j.Plugin
+import org.pf4j.PluginFactory
+import org.pf4j.PluginWrapper
 import org.pf4j.DefaultPluginManager
 import org.pf4j.PluginDescriptorFinder
 import org.pf4j.PluginLoader
 import org.pf4j.PluginRepository
 import org.pf4j.PluginState
 import org.pf4j.PluginStatusProvider
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 
@@ -26,6 +30,8 @@ internal class YuukaPluginManager(
 
     init {
         setSystemVersion(HOST_VERSION)
+        // 与宿主目录预校验保持一致: 精确 requires 按精确版本比较, 不隐式改写为 >=.
+        setExactVersionAllowed(true)
         setResolveRecoveryStrategy(
             AbstractPluginManager.ResolveRecoveryStrategy.IGNORE_PLUGIN_AND_CONTINUE,
         )
@@ -40,6 +46,32 @@ internal class YuukaPluginManager(
         yuukaPluginDescriptorFinder()
 
     override fun createPluginLoader(): PluginLoader = YuukaPluginLoader(this)
+
+    override fun createPluginFactory(): PluginFactory = object : PluginFactory {
+        override fun create(wrapper: PluginWrapper): Plugin {
+            val type = wrapper.pluginClassLoader.loadClass(wrapper.descriptor.pluginClass)
+            val constructor = try {
+                type.getConstructor(PluginWrapper::class.java)
+            } catch (_: NoSuchMethodException) {
+                type.getConstructor()
+            }
+            try {
+                val instance = constructor.newInstance(wrapper)
+                return instance as? Plugin
+                    ?: throw IllegalStateException(
+                        "Plugin entrypoint does not extend org.pf4j.Plugin: ${type.name}",
+                    )
+            } catch (error: InvocationTargetException) {
+                val cause = error.targetException ?: error
+                // 保留真实构造失败原因, 不重复实例化; 由协调器统一清理 PF4J 包装与运行标志.
+                throw IllegalStateException(
+                    "Plugin constructor failed (${wrapper.pluginId}): " +
+                        (cause.message ?: cause.javaClass.simpleName),
+                    cause,
+                )
+            }
+        }
+    }
 
     override fun createPluginRepository(): PluginRepository = object : PluginRepository {
         override fun getPluginPaths(): List<Path> =

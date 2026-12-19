@@ -24,8 +24,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /** 配置绑定的逐字段错误, `path` 使用 JSON 路径表示. */
 internal data class ConfigFieldError(val path: String, val message: String)
@@ -60,25 +60,25 @@ internal class ConfigWriteValidationException(
  */
 internal class MutablePluginConfig<T : Any>(
     override val pluginId: String,
-    initialRevision: Long,
+    private val initialRevision: Long,
 ) : PluginConfig<T> {
-    private val reference = AtomicReference<T?>()
-    private val revisionValue = AtomicLong(initialRevision)
+    private data class Snapshot<T : Any>(val value: T, val revision: Long)
 
-    override val revision: Long get() = revisionValue.get()
+    @Volatile
+    private var snapshot: Snapshot<T>? = null
+
+    override val revision: Long get() = snapshot?.revision ?: initialRevision
 
     fun initialize(value: T, revision: Long) {
-        reference.set(value)
-        revisionValue.set(revision)
+        snapshot = Snapshot(value, revision)
     }
 
     fun replace(value: T, revision: Long) {
-        reference.set(value)
-        revisionValue.set(revision)
+        snapshot = Snapshot(value, revision)
     }
 
     override fun current(): T =
-        reference.get() ?: throw IllegalStateException("Plugin config is not bound: $pluginId")
+        snapshot?.value ?: throw IllegalStateException("Plugin config is not bound: $pluginId")
 }
 
 /**
@@ -120,7 +120,7 @@ internal class PluginConfigView(initial: Map<String, Any?>) : ConfigView {
  */
 internal class PreparedPluginConfig(
     val typed: MutablePluginConfig<Any>?,
-    val rawView: PluginConfigView?,
+    val rawView: PluginConfigView,
 ) {
     val pluginConfig: PluginConfig<*>? get() = typed
 }
@@ -190,7 +190,7 @@ internal class PluginConfigManager(
     /**
      * 为一次插件启动绑定当前配置快照并登记活动配置.
      *
-     * 未声明 config.class 且没有配置文件时返回两个 null 的句柄, 也不登记活动配置.
+     * 始终提供原始只读视图并登记活动配置; 未声明 config.class 时原始视图初始为空对象.
      * 绑定在子容器 refresh 前完成; 失败会抛 [ConfigBindingException] 且不留下活动条目.
      *
      * @param metadata 当前加载元数据.
@@ -200,9 +200,7 @@ internal class PluginConfigManager(
     fun prepare(metadata: PluginMetadata, classLoader: ClassLoader): PreparedPluginConfig {
         val id = metadata.id
         val path = fileFor(id)
-        val hasFile = Files.isRegularFile(path)
         val hasTyped = metadata.configClass != null
-        if (!hasFile && !hasTyped) return PreparedPluginConfig(null, null)
 
         val raw = readRawObject(path, missingAsEmpty = true)
         val frozen = freezeJson(raw) as Map<String, Any?>
@@ -212,7 +210,6 @@ internal class PluginConfigManager(
             val value = bindTyped(raw, metadata.configClass!!, classLoader, path)
             typed.initialize(freezeTyped(value), revision.get())
         }
-        active[id]?.let { /* 同一 ID 的新实例在重新开放作用域前替换旧登记. */ }
         active[id] = ActivePluginConfig(metadata, classLoader, typed, rawView, raw, frozen)
         return PreparedPluginConfig(typed, rawView)
     }
@@ -460,12 +457,20 @@ internal class PluginConfigManager(
     }
 
     private fun freezeTyped(value: Any?): Any =
-        ConfigFreezer.freeze(value) ?: throw ConfigBindingException(
-            listOf(ConfigFieldError("$", "configuration must not be null")),
-        )
+        try {
+            ConfigFreezer.freeze(value) ?: throw ConfigBindingException(
+                listOf(ConfigFieldError("$", "configuration must not be null")),
+            )
+        } catch (error: ConfigBindingException) {
+            throw error
+        } catch (error: Exception) {
+            throw ConfigBindingException(
+                listOf(ConfigFieldError("$", error.message ?: "configuration could not be frozen")),
+            )
+        }
 
     /** 递归复制并冻结配置数据对象中的集合与数组, 避免共享可变状态. */
-    private object ConfigFreezer {
+    internal object ConfigFreezer {
         fun freeze(value: Any?): Any? {
             if (value == null) return null
             val visited = IdentityHashMap<Any, Any>()
@@ -475,7 +480,20 @@ internal class PluginConfigManager(
         private fun freezeValue(value: Any?, visited: IdentityHashMap<Any, Any>): Any? {
             if (value == null) return null
             return when (value) {
-                is String, is Number, is Boolean, is Char, is Enum<*> -> value
+                is String, is Boolean, is Char, is Enum<*> -> value
+                is Byte, is Short, is Int, is Long, is Float, is Double -> value
+                is BigInteger, is BigDecimal -> value
+                is Pair<*, *> -> Pair(
+                    freezeValue(value.first, visited),
+                    freezeValue(value.second, visited),
+                )
+
+                is Triple<*, *, *> -> Triple(
+                    freezeValue(value.first, visited),
+                    freezeValue(value.second, visited),
+                    freezeValue(value.third, visited),
+                )
+
                 is Map<*, *> -> {
                     val copy = LinkedHashMap<Any?, Any?>()
                     for ((key, item) in value) copy[freezeValue(key, visited)] = freezeValue(item, visited)
@@ -486,18 +504,36 @@ internal class PluginConfigManager(
                     LinkedHashSet(value.map { freezeValue(it, visited) }),
                 )
 
-                is Collection<*> -> Collections.unmodifiableList(value.map { freezeValue(it, visited) })
-                is Array<*> -> value.map { freezeValue(it, visited) }.toTypedArray()
-                is IntArray -> value.copyOf()
-                is LongArray -> value.copyOf()
-                is BooleanArray -> value.copyOf()
-                is DoubleArray -> value.copyOf()
-                is FloatArray -> value.copyOf()
-                is ShortArray -> value.copyOf()
-                is ByteArray -> value.copyOf()
-                is CharArray -> value.copyOf()
+                is Collection<*> -> {
+                    val copy = ArrayList<Any?>()
+                    for (item in value) copy += freezeValue(item, visited)
+                    Collections.unmodifiableList<Any?>(copy)
+                }
+
+                is Array<*>, is IntArray, is LongArray, is BooleanArray, is DoubleArray,
+                is FloatArray, is ShortArray, is ByteArray, is CharArray ->
+                    throw ConfigBindingException(
+                        listOf(
+                            ConfigFieldError(
+                                "$",
+                                "unsupported mutable configuration array type: ${value.javaClass.name}",
+                            ),
+                        ),
+                    )
+
                 else -> {
-                    if (isSimpleJdkValue(value.javaClass)) return value
+                    if (isImmutableJdkValue(value.javaClass)) return value
+                    if (isOpaquePlatformType(value.javaClass)) {
+                        throw ConfigBindingException(
+                            listOf(
+                                ConfigFieldError(
+                                    "$",
+                                    "unsupported mutable or opaque configuration value type: " +
+                                        value.javaClass.name,
+                                ),
+                            ),
+                        )
+                    }
                     visited[value]?.let { return it }
                     visited[value] = value
                     var type: Class<*>? = value.javaClass
@@ -505,8 +541,13 @@ internal class PluginConfigManager(
                         for (field in type.declaredFields) {
                             if (Modifier.isStatic(field.modifiers) || field.isSynthetic) continue
                             if (!field.trySetAccessible()) {
-                                throw IllegalStateException(
-                                    "Cannot freeze config field ${type.name}.${field.name}",
+                                throw ConfigBindingException(
+                                    listOf(
+                                        ConfigFieldError(
+                                            "$",
+                                            "cannot freeze config field ${type.name}.${field.name}",
+                                        ),
+                                    ),
                                 )
                             }
                             val original = field.get(value)
@@ -515,9 +556,14 @@ internal class PluginConfigManager(
                                 try {
                                     field.set(value, frozen)
                                 } catch (error: IllegalAccessException) {
-                                    throw IllegalStateException(
-                                        "Cannot replace config field ${type.name}.${field.name}",
-                                        error,
+                                    throw ConfigBindingException(
+                                        listOf(
+                                            ConfigFieldError(
+                                                "$",
+                                                "cannot replace config field ${type.name}.${field.name}: " +
+                                                    error.message,
+                                            ),
+                                        ),
                                     )
                                 }
                             }
@@ -529,9 +575,18 @@ internal class PluginConfigManager(
             }
         }
 
-        private fun isSimpleJdkValue(type: Class<*>): Boolean {
+        private fun isImmutableJdkValue(type: Class<*>): Boolean =
+            type.name.startsWith("java.time.") ||
+                type == UUID::class.java ||
+                type == java.net.URI::class.java ||
+                type == java.util.Locale::class.java ||
+                type == java.util.Currency::class.java ||
+                java.nio.file.Path::class.java.isAssignableFrom(type)
+
+        private fun isOpaquePlatformType(type: Class<*>): Boolean {
             val name = type.name
-            return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("kotlin.")
+            return name.startsWith("java.") || name.startsWith("javax.") ||
+                name.startsWith("kotlin.") || name.startsWith("kotlinx.")
         }
     }
 

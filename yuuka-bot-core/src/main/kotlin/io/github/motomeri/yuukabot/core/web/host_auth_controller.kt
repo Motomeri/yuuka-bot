@@ -4,12 +4,10 @@ import io.github.motomeri.yuukabot.core.plugin.PluginOperationException
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication
 import org.springframework.http.HttpHeaders
-import org.springframework.http.ResponseCookie
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RestController
 import tools.jackson.databind.json.JsonMapper
-import java.time.Duration
 
 /**
  * 仅提供会话登录与注销的无页面端点.
@@ -21,6 +19,7 @@ import java.time.Duration
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 internal class HostAuthController(
     private val authService: HostAuthService,
+    private val securitySettings: HostSecuritySettings,
 ) {
     /**
      * 用管理密钥换取会话与 CSRF Cookie.
@@ -30,35 +29,24 @@ internal class HostAuthController(
     @PostMapping("/console/login")
     fun login(request: HttpServletRequest): ResponseEntity<Void> {
         val ip = request.remoteAddr ?: "unknown"
-        if (authService.isRateLimited(ip)) {
-            throw PluginOperationException(
-                "AUTH_RATE_LIMITED",
-                "Too many failed authentication attempts; retry later",
-                retryAfter = true,
-            )
-        }
         val token = readToken(request)
         if (token.isNullOrEmpty() || !authService.authenticateToken(token)) {
+            if (authService.isRateLimited(ip)) {
+                throw PluginOperationException(
+                    "AUTH_RATE_LIMITED",
+                    "Too many failed authentication attempts; retry later",
+                    retryAfter = true,
+                )
+            }
             authService.recordFailure(ip)
             throw PluginOperationException("AUTH_REQUIRED", "Invalid management token")
         }
         authService.clearFailures(ip)
         val session = authService.createSession()
-        val cookies = listOf(
-            ResponseCookie.from(HostAuthCookies.SESSION, session.id)
-                .httpOnly(true)
-                .sameSite("Lax")
-                .path("/")
-                .maxAge(SESSION_IDLE)
-                .build()
-                .toString(),
-            ResponseCookie.from(HostAuthCookies.CSRF, session.csrfToken)
-                .httpOnly(false)
-                .sameSite("Lax")
-                .path("/")
-                .maxAge(SESSION_IDLE)
-                .build()
-                .toString(),
+        val cookies = HostAuthCookieSupport.activeCookies(
+            session.id,
+            session.csrfToken,
+            secure = securitySettings.cookieSecure || request.isSecure,
         )
         val builder = ResponseEntity.noContent()
         cookies.forEach { builder.header(HttpHeaders.SET_COOKIE, it) }
@@ -70,21 +58,8 @@ internal class HostAuthController(
     fun logout(request: HttpServletRequest): ResponseEntity<Void> {
         val sessionId = request.cookies?.firstOrNull { it.name == HostAuthCookies.SESSION }?.value
         if (sessionId != null) authService.logout(sessionId)
-        val expired = listOf(
-            ResponseCookie.from(HostAuthCookies.SESSION, "")
-                .httpOnly(true)
-                .sameSite("Lax")
-                .path("/")
-                .maxAge(Duration.ZERO)
-                .build()
-                .toString(),
-            ResponseCookie.from(HostAuthCookies.CSRF, "")
-                .httpOnly(false)
-                .sameSite("Lax")
-                .path("/")
-                .maxAge(Duration.ZERO)
-                .build()
-                .toString(),
+        val expired = HostAuthCookieSupport.expiredCookies(
+            securitySettings.cookieSecure || request.isSecure,
         )
         val builder = ResponseEntity.noContent()
         expired.forEach { builder.header(HttpHeaders.SET_COOKIE, it) }
@@ -106,6 +81,5 @@ internal class HostAuthController(
 
     private companion object {
         private val mapper = JsonMapper.builder().build()
-        private val SESSION_IDLE: Duration = Duration.ofMinutes(30)
     }
 }

@@ -8,7 +8,6 @@ import io.github.motomeri.yuukabot.sdk.web.PluginWebRoutes
 import org.slf4j.MDC
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 一个插件从加载到卸载期间的全部宿主作用域服务.
@@ -26,20 +25,33 @@ internal class PluginScope(
     private val webRegistry: PluginWebRegistry,
 ) : AutoCloseable {
     private val localBus = EventBusImpl()
-    private val subscriptions = CopyOnWriteArrayList<Subscription>()
-    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val stateLock = Any()
+    private var closed = false
+    private val subscriptions = LinkedHashSet<Subscription>()
 
-    val eventBus = ScopedEventBus(globalBus, localBus)
+    val eventBus = ScopedEventBus(globalBus, localBus, ::track)
     val scheduler = PluginSchedulerImpl(pluginId)
     val web: PluginWebRoutes = webRegistry.routesFor(pluginId)
 
-    /** 登记一个随本作用域关闭的额外订阅句柄. */
-    fun track(subscription: Subscription) {
-        if (closed.get()) {
-            subscription.close()
-        } else {
-            subscriptions += subscription
+    /**
+     * 原子登记一个随本作用域关闭的订阅句柄.
+     *
+     * 与 [close] 在同一锁下互斥: 已关闭时立即关闭新句柄, 不会留下卸载后的监听器.
+     *
+     * @param subscription 要登记的句柄.
+     * @return 原句柄, 便于调用方继续使用.
+     */
+    fun track(subscription: Subscription): Subscription {
+        val closeImmediately = synchronized(stateLock) {
+            if (closed) {
+                true
+            } else {
+                subscriptions += subscription
+                false
+            }
         }
+        if (closeImmediately) subscription.close()
+        return subscription
     }
 
     /** 只向本插件同步分发私有事件. */
@@ -61,9 +73,12 @@ internal class PluginScope(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        subscriptions.forEach { runCatching { it.close() } }
-        subscriptions.clear()
+        val toClose = synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            subscriptions.toList().also { subscriptions.clear() }
+        }
+        toClose.forEach { runCatching { it.close() } }
         webRegistry.remove(pluginId)
         scheduler.close()
     }

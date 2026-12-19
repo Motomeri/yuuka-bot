@@ -87,8 +87,18 @@ internal class MultiParentApplicationContext(
     override fun <T : Any> getBeanProvider(requiredType: Class<T>): ObjectProvider<T> =
         FacadeObjectProvider(ResolvableType.forClass(requiredType))
 
+    override fun <T : Any> getBeanProvider(
+        requiredType: Class<T>,
+        allowEagerInit: Boolean,
+    ): ObjectProvider<T> = FacadeObjectProvider(ResolvableType.forClass(requiredType))
+
     override fun <T : Any> getBeanProvider(requiredType: ResolvableType): ObjectProvider<T> =
         FacadeObjectProvider(requiredType)
+
+    override fun <T : Any> getBeanProvider(
+        requiredType: ResolvableType,
+        allowEagerInit: Boolean,
+    ): ObjectProvider<T> = FacadeObjectProvider(requiredType)
 
     override fun <T : Any> getBeanProvider(
         requiredType: ParameterizedTypeReference<T>,
@@ -272,6 +282,8 @@ internal class MultiParentApplicationContext(
 
         override fun getIfUnique(): T? = try {
             firstProvider().getIfUnique()
+        } catch (_: NoSuchBeanDefinitionException) {
+            null
         } catch (_: NoUniqueBeanDefinitionException) {
             null
         }

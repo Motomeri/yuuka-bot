@@ -13,6 +13,7 @@ internal object HostRuntimeProperties {
     const val DATA_DIRECTORY = "yuuka.runtime.dataDirectory"
     const val AUTH_TOKEN_ENV = "yuuka.auth.token-env"
     const val AUTH_TOKEN = "yuuka.auth.token"
+    const val AUTH_COOKIE_SECURE = "yuuka.auth.cookie-secure"
     const val AUTH_TOKEN_GENERATED = "yuuka.auth.token-generated"
     const val CONSOLE_ENABLED = "yuuka.console.enabled"
 }

@@ -15,7 +15,6 @@ import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 插件独立路由的宿主动态注册表.
@@ -53,16 +52,8 @@ internal class PluginWebRegistry {
             ?: throw IllegalStateException("Plugin web deployment is not open: $pluginId")
         return object : PluginWebRoutes {
             override fun register(routes: RouterFunction<ServerResponse>): Subscription {
-                check(deployment.active.get()) { "Plugin web deployment is closed: $pluginId" }
-                deployment.routes += routes
-                val closed = AtomicBoolean(false)
-                return object : Subscription {
-                    override fun close() {
-                        if (closed.compareAndSet(false, true)) {
-                            deployment.routes.remove(routes)
-                        }
-                    }
-                }
+                return deployment.register(routes)
+                    ?: throw IllegalStateException("Plugin web deployment is closed: $pluginId")
             }
         }
     }
@@ -70,7 +61,7 @@ internal class PluginWebRegistry {
     /** 判断请求路径是否命中任何插件的公开路由白名单. */
     fun isPublic(pluginId: String, requestPath: String): Boolean {
         val deployment = deployments[pluginId] ?: return false
-        if (!deployment.active.get()) return false
+        if (!deployment.isAccepting()) return false
         return deployment.publicPaths.any { publicPath ->
             val full = deployment.publicPrefix + if (publicPath == "/") "" else publicPath
             when {
@@ -95,8 +86,7 @@ internal class PluginWebRegistry {
     /** 停止插件新请求准入并等待在途处理器结束; 超时返回 false. */
     fun quiesce(pluginId: String, timeout: Duration = Duration.ofSeconds(5)): Boolean {
         val deployment = deployments[pluginId] ?: return true
-        deployment.active.set(false)
-        return deployment.awaitIdle(timeout)
+        return deployment.quiesce(timeout)
     }
 
     /** 在插件子容器关闭后彻底移除部署对象. */
@@ -107,10 +97,11 @@ internal class PluginWebRegistry {
     private fun route(request: ServerRequest): Optional<HandlerFunction<ServerResponse>> {
         val path = request.path()
         for (deployment in deployments.values) {
-            if (!deployment.active.get()) continue
             val fullPrefix = deployment.publicPrefix
             if (path != fullPrefix && !path.startsWith("$fullPrefix/")) continue
-            if (deployment.routes.isEmpty()) return Optional.empty()
+            if (!deployment.isAccepting() || deployment.routes.isEmpty()) continue
+            // 准入与占名必须在返回 handler 之前原子完成; 否则匹配后、调用前的请求会漏算在途.
+            val release = deployment.tryEnter() ?: continue
             val combined = RouterFunction<ServerResponse> { nestedRequest ->
                 for (candidate in deployment.routes) {
                     val handler = candidate.route(nestedRequest)
@@ -122,15 +113,41 @@ internal class PluginWebRegistry {
                 RequestPredicates.path(fullPrefix),
                 combined,
             )
-            val matched = nested.route(request)
-            if (matched.isEmpty) continue
+            val matched = try {
+                nested.route(request)
+            } catch (error: Throwable) {
+                release()
+                throw error
+            }
+            if (matched.isEmpty) {
+                release()
+                continue
+            }
             return matched.map { handler ->
                 HandlerFunction<ServerResponse> { nestedRequest ->
-                    deployment.inFlight.incrementAndGet()
                     val previous = Thread.currentThread().contextClassLoader
                     Thread.currentThread().contextClassLoader = deployment.classLoader
                     try {
-                        handler.handle(nestedRequest)
+                        val response = handler.handle(nestedRequest)
+                        if (isAsyncResponse(nestedRequest, response)) {
+                            logger.warn(
+                                "Rejected async plugin web response, pluginId={}, path={}",
+                                deployment.pluginId,
+                                path,
+                            )
+                            ServerResponse.status(500)
+                                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                                .body(
+                                    mapOf(
+                                        "title" to "PLUGIN_ROUTE_ASYNC_UNSUPPORTED",
+                                        "status" to 500,
+                                        "detail" to "Async plugin web responses are not supported",
+                                        "pluginId" to deployment.pluginId,
+                                    ),
+                                )
+                        } else {
+                            response
+                        }
                     } catch (error: Exception) {
                         logger.error(
                             "Plugin web route failed, pluginId={}, path={}",
@@ -150,12 +167,18 @@ internal class PluginWebRegistry {
                             )
                     } finally {
                         Thread.currentThread().contextClassLoader = previous
-                        deployment.inFlight.decrementAndGet()
+                        release()
                     }
                 }
             }
         }
         return Optional.empty()
+    }
+
+    private fun isAsyncResponse(request: ServerRequest, response: ServerResponse): Boolean {
+        if (request.servletRequest().isAsyncStarted) return true
+        val typeName = response.javaClass.simpleName
+        return typeName.endsWith("AsyncServerResponse")
     }
 
     private inner class Deployment(
@@ -164,21 +187,58 @@ internal class PluginWebRegistry {
         publicPaths: List<String>,
         val classLoader: ClassLoader,
     ) {
-        val active = AtomicBoolean(true)
         val routes = CopyOnWriteArrayList<RouterFunction<ServerResponse>>()
-        val inFlight = AtomicInteger(0)
+        private val stateLock = Any()
+        private var accepting = true
+        private var inFlight = 0
         val publicPrefix: String =
             "/plugin-web/$pluginId" + if (basePath == "/") "" else basePath
         val publicPaths: List<String> = publicPaths.map { normalizePublic(it) }
 
+        fun isAccepting(): Boolean = synchronized(stateLock) { accepting }
+
+        fun register(routes: RouterFunction<ServerResponse>): Subscription? {
+            val subscription = synchronized(stateLock) {
+                if (!accepting) return null
+                this.routes += routes
+                val closed = AtomicBoolean(false)
+                object : Subscription {
+                    override fun close() {
+                        if (closed.compareAndSet(false, true)) {
+                            this@Deployment.routes.remove(routes)
+                        }
+                    }
+                }
+            }
+            return subscription
+        }
+
+        fun tryEnter(): (() -> Unit)? {
+            synchronized(stateLock) {
+                if (!accepting) return null
+                inFlight++
+            }
+            val released = AtomicBoolean(false)
+            return {
+                if (released.compareAndSet(false, true)) {
+                    synchronized(stateLock) { inFlight-- }
+                }
+            }
+        }
+
+        fun quiesce(timeout: Duration): Boolean {
+            synchronized(stateLock) { accepting = false }
+            return awaitIdle(timeout)
+        }
+
         fun deactivate() {
-            active.set(false)
+            synchronized(stateLock) { accepting = false }
             routes.clear()
         }
 
         fun awaitIdle(timeout: Duration): Boolean {
             val deadline = System.nanoTime() + timeout.toNanos()
-            while (inFlight.get() > 0) {
+            while (synchronized(stateLock) { inFlight } > 0) {
                 if (System.nanoTime() >= deadline) return false
                 java.util.concurrent.locks.LockSupport.parkNanos(
                     java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(5),

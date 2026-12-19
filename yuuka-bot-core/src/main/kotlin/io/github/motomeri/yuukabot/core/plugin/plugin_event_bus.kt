@@ -17,7 +17,6 @@ import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
 
 /**
@@ -32,6 +31,7 @@ import java.util.concurrent.locks.LockSupport
 internal class ScopedEventBus(
     private val globalBus: EventBus,
     private val localBus: EventBusImpl,
+    private val register: (Subscription) -> Subscription = { it },
 ) : EventBus {
 
     override fun <T : BotEvent> subscribe(
@@ -41,12 +41,13 @@ internal class ScopedEventBus(
     ): Subscription {
         val local = localBus.subscribe(type, priority, listener)
         val global = globalBus.subscribe(type, priority, listener)
-        return object : Subscription {
+        val combined = object : Subscription {
             override fun close() {
                 local.close()
                 global.close()
             }
         }
+        return register(combined)
     }
 
     override fun publish(event: BotEvent) {
@@ -71,9 +72,10 @@ internal class PluginSchedulerImpl(
     val pluginId: String,
 ) : PluginScheduler {
 
-    private val accepting = AtomicBoolean(true)
-    private val closed = AtomicBoolean(false)
-    private val activeTasks = AtomicInteger(0)
+    private val stateLock = Any()
+    private var accepting = true
+    private var closed = false
+    private var activeTasks = 0
     private val serialChains = ConcurrentHashMap<Any, CompletableFuture<Void>>()
     private val executor = Executors.newThreadPerTaskExecutor(
         Thread.ofVirtual().name("$pluginId-vt-", 0).factory(),
@@ -83,50 +85,64 @@ internal class PluginSchedulerImpl(
     }
 
     /** 当前已开始但尚未结束的异步/定时任务数量. */
-    val activeTaskCount: Int get() = activeTasks.get()
+    val activeTaskCount: Int get() = synchronized(stateLock) { activeTasks }
 
     /** 执行器是否已完全终止, 泄漏检测的诊断指标. */
     fun isTerminated(): Boolean = executor.isTerminated && timer.isTerminated
 
     override fun execute(task: () -> Unit) {
-        ensureAccepting()
+        val release = requireTicket()
         try {
             executor.execute {
-                if (!accepting.get()) return@execute
-                runTracked(task, isolate = true)
+                runReserved(task, isolate = true, release = release)
             }
         } catch (error: RejectedExecutionException) {
+            release()
             throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
+        } catch (error: Throwable) {
+            release()
+            throw error
         }
     }
 
     override fun <T> submit(task: () -> T): Future<T> {
-        ensureAccepting()
-        activeTasks.incrementAndGet()
+        val release = requireTicket()
         try {
             return executor.submit(Callable {
                 try {
                     task()
                 } finally {
-                    activeTasks.decrementAndGet()
+                    release()
                 }
             })
         } catch (error: RejectedExecutionException) {
-            activeTasks.decrementAndGet()
+            release()
             throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
+        } catch (error: Throwable) {
+            release()
+            throw error
         }
     }
 
     override fun executeSerial(key: Any, task: () -> Unit) {
-        ensureAccepting()
-        val next = serialChains.compute(key) { _, previous ->
-            val gate = previous ?: CompletableFuture.completedFuture(null)
-            gate.handle { _, _ -> null }.thenRunAsync({
-                if (!accepting.get()) return@thenRunAsync
-                runTracked(task, isolate = true)
-            }, executor)
-        } ?: throw IllegalStateException("Unable to queue serial task for $pluginId")
-        next.whenComplete { _, _ -> serialChains.remove(key, next) }
+        val release = requireTicket()
+        val next: CompletableFuture<Void>
+        try {
+            next = serialChains.compute(key) { _, previous ->
+                val gate = previous ?: CompletableFuture.completedFuture(null)
+                gate.handle { _, _ -> null }.thenRunAsync({
+                    runReserved(task, isolate = true, release = release)
+                }, executor)
+            } ?: throw IllegalStateException("Unable to queue serial task for $pluginId")
+        } catch (error: Throwable) {
+            release()
+            throw error
+        }
+        // 取消或执行器拒绝导致任务体未运行时也必须释放已占用的准入名额.
+        next.whenComplete { _, _ ->
+            release()
+            serialChains.remove(key, next)
+        }
     }
 
     override fun scheduleAtFixedRate(
@@ -134,14 +150,18 @@ internal class PluginSchedulerImpl(
         period: Duration,
         task: () -> Unit,
     ): Subscription {
-        ensureAccepting()
         require(!period.isNegative && !period.isZero) { "period must be greater than zero" }
         require(!initialDelay.isNegative) { "initialDelay must not be negative" }
+        synchronized(stateLock) {
+            if (!accepting || closed) {
+                throw RejectedExecutionException("Plugin scheduler is stopped: $pluginId")
+            }
+        }
         val future = try {
             timer.scheduleAtFixedRate(
                 {
-                    if (!accepting.get()) return@scheduleAtFixedRate
-                    runTracked(task, isolate = true)
+                    val release = acquireTicket() ?: return@scheduleAtFixedRate
+                    runReserved(task, isolate = true, release = release)
                 },
                 initialDelay.toNanos(),
                 period.toNanos(),
@@ -162,13 +182,13 @@ internal class PluginSchedulerImpl(
 
     /** 停止接收新任务, 但暂不关闭执行器, 以便等待在途任务归零. */
     fun beginQuiesce() {
-        accepting.set(false)
+        synchronized(stateLock) { accepting = false }
     }
 
     /** 等待活跃任务归零; 超时返回 false, 不强行终止线程. */
     fun awaitIdle(timeout: Duration): Boolean {
         val deadline = System.nanoTime() + timeout.toNanos()
-        while (activeTasks.get() > 0) {
+        while (activeTaskCount > 0) {
             if (System.nanoTime() >= deadline) return false
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
         }
@@ -176,8 +196,11 @@ internal class PluginSchedulerImpl(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        accepting.set(false)
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            accepting = false
+        }
         serialChains.values.forEach { it.cancel(false) }
         serialChains.clear()
         timer.shutdownNow()
@@ -190,14 +213,26 @@ internal class PluginSchedulerImpl(
         }
     }
 
-    private fun ensureAccepting() {
-        if (!accepting.get() || closed.get()) {
-            throw RejectedExecutionException("Plugin scheduler is stopped: $pluginId")
+    /**
+     * 在同一锁内完成"仍开放、准入、占用名额"; 返回幂等的释放回调.
+     */
+    private fun acquireTicket(): (() -> Unit)? {
+        synchronized(stateLock) {
+            if (!accepting || closed) return null
+            activeTasks++
+        }
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                synchronized(stateLock) { activeTasks-- }
+            }
         }
     }
 
-    private fun runTracked(task: () -> Unit, isolate: Boolean) {
-        activeTasks.incrementAndGet()
+    private fun requireTicket(): () -> Unit = acquireTicket()
+        ?: throw RejectedExecutionException("Plugin scheduler is stopped: $pluginId")
+
+    private fun runReserved(task: () -> Unit, isolate: Boolean, release: () -> Unit) {
         try {
             task()
         } catch (error: InterruptedException) {
@@ -210,7 +245,7 @@ internal class PluginSchedulerImpl(
                 throw error
             }
         } finally {
-            activeTasks.decrementAndGet()
+            release()
         }
     }
 

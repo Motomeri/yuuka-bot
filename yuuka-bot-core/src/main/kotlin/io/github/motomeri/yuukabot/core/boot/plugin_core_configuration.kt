@@ -2,10 +2,14 @@ package io.github.motomeri.yuukabot.core.boot
 
 import io.github.motomeri.yuukabot.api.bot.BotBus
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
+import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
+import io.github.motomeri.yuukabot.core.bot.BotConnectionFactory
+import io.github.motomeri.yuukabot.core.bot.BotRegistry
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.core.plugin.PluginConfigManager
 import io.github.motomeri.yuukabot.core.plugin.PluginLifecycleCoordinator
 import io.github.motomeri.yuukabot.core.web.HostAuthService
+import io.github.motomeri.yuukabot.core.web.HostSecuritySettings
 import io.github.motomeri.yuukabot.core.web.HostShutdownService
 import org.springframework.context.ApplicationContext
 import org.springframework.context.annotation.Bean
@@ -33,6 +37,12 @@ internal class PluginCoreConfiguration {
     }
 
     @Bean
+    fun adapterSupervisor(
+        connectionFactory: BotConnectionFactory,
+        botRegistry: BotRegistry,
+    ): AdapterSupervisor = AdapterSupervisor(connectionFactory, botRegistry)
+
+    @Bean
     fun pluginLifecycleCoordinator(
         environment: Environment,
         hostContext: ApplicationContext,
@@ -40,6 +50,7 @@ internal class PluginCoreConfiguration {
         messageSegments: MessageSegmentsImpl,
         eventBus: EventBusImpl,
         configManager: PluginConfigManager,
+        adapterSupervisor: AdapterSupervisor,
     ): PluginLifecycleCoordinator = PluginLifecycleCoordinator(
         pluginsDirectory = Path.of(requireProperty(environment, HostRuntimeProperties.PLUGINS_DIRECTORY)),
         hostHome = Path.of(requireProperty(environment, HostRuntimeProperties.HOME)),
@@ -48,6 +59,7 @@ internal class PluginCoreConfiguration {
         messageSegments = messageSegments,
         globalEventBus = eventBus,
         configManager = configManager,
+        adapterSupervisor = adapterSupervisor,
         clock = clock,
     )
 
@@ -58,6 +70,10 @@ internal class PluginCoreConfiguration {
     @Bean
     fun hostAuthService(environment: Environment): HostAuthService =
         HostAuthService(environment, clock)
+
+    @Bean
+    fun hostSecuritySettings(environment: Environment): HostSecuritySettings =
+        HostSecuritySettings(environment)
 
     @Bean
     fun hostShutdownService(
