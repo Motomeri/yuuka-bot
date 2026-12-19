@@ -206,7 +206,7 @@ class PluginCatalogTest {
             runtimeLoaded = true
             state = PluginState.STARTED
         }
-        writeJar(plugins, "aa-copy.jar", metadata("aa"))
+        writeJar(plugins, "zz-copy.jar", metadata("aa"))
 
         val report = catalog.scan()
 

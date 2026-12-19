@@ -13,6 +13,7 @@ import io.github.motomeri.yuukabot.core.event.EventBusImpl
 import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -115,6 +116,60 @@ class AdapterSupervisorTest {
         replacement.close()
     }
 
+    @Test
+    fun `适配器 close 永不返回时有界等待并照常关闭连接与释放租约`() {
+        val registry = BotRegistry(EventBusImpl())
+        val supervisor = AdapterSupervisor(
+            factory(registry),
+            registry,
+            closeTimeout = Duration.ofMillis(120),
+        )
+        val adapter = FakeAdapter(blockCloseUntilReleased = true)
+        supervisor.start("it-adapter", mapOf("provider" to AdapterProvider { adapter }))
+        val startedAt = System.nanoTime()
+
+        supervisor.stop("it-adapter")
+
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assertTrue(elapsedMs < 1_000, "close 不得把生命周期锁拖到无界: ${elapsedMs}ms")
+        assertEquals(0, supervisor.activeCount("it-adapter"))
+        assertTrue(registry.onlineBotInfos("test").isEmpty())
+        val replacement = registry.openConnection("other-adapter", FakeAdapter()) { }
+        replacement.registerBot(TEST_BOT, "Replacement")
+        assertEquals("other-adapter", registry.onlineBotInfos("test").single().adapterPluginId)
+        replacement.close()
+        adapter.releaseBlockedClose()
+    }
+
+    @Test
+    fun `忽略中断且 close 不解除阻塞的启动线程仍被隔离直到实际退出`() {
+        val registry = BotRegistry(EventBusImpl())
+        val supervisor = AdapterSupervisor(
+            factory(registry),
+            registry,
+            startTimeout = Duration.ofMillis(80),
+            closeTimeout = Duration.ofMillis(120),
+            startCancellationGrace = Duration.ofMillis(50),
+        )
+        val adapter = FakeAdapter(ignoreInterruptStart = true)
+
+        val error = assertFailsWith<IllegalStateException> {
+            supervisor.start("it-adapter", mapOf("stubborn" to AdapterProvider { adapter }))
+        }
+
+        assertTrue(error.message!!.contains("quarantined"))
+        assertTrue(adapter.closed)
+        assertTrue(supervisor.quarantinedStartCount() >= 1, "仍需监督尚未退出的启动线程")
+        assertTrue(registry.onlineBotInfos("test").isEmpty())
+        adapter.releaseBlockedStart()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (supervisor.quarantinedStartCount() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+        }
+        assertEquals(0, supervisor.quarantinedStartCount(), "启动线程迟到退出后监督应收敛")
+        assertTrue(registry.onlineBotInfos("test").isEmpty(), "迟到注册必须被已关闭连接拒绝")
+    }
+
     private fun factory(registry: BotRegistry): BotConnectionFactory = object : BotConnectionFactory {
         override fun open(owner: AdapterOwner, adapter: BotAdapter): BotConnection =
             registry.openConnection(owner.pluginId, adapter) { }
@@ -124,15 +179,30 @@ class AdapterSupervisorTest {
         private val failStart: Boolean = false,
         private val failClose: Boolean = false,
         private val blockStartUntilClose: Boolean = false,
+        private val blockCloseUntilReleased: Boolean = false,
+        private val ignoreInterruptStart: Boolean = false,
     ) : BotAdapter {
         override val platform: String = "test"
         override val capabilities: AdapterCapabilities = AdapterCapabilities(emptySet())
         var closed = false
         var host: AdapterHost? = null
         private val release = CountDownLatch(1)
+        private val releaseClose = CountDownLatch(1)
+        private val releaseStubbornStart = CountDownLatch(1)
 
         override fun start(host: AdapterHost) {
             this.host = host
+            if (ignoreInterruptStart) {
+                while (releaseStubbornStart.count > 0) {
+                    try {
+                        releaseStubbornStart.await()
+                    } catch (_: InterruptedException) {
+                        // 故意忽略中断且不依赖 close, 模拟不配合的平台 SDK.
+                    }
+                }
+                host.registerBot(TEST_BOT, "Late Bot")
+                return
+            }
             if (blockStartUntilClose) {
                 release.await(2, java.util.concurrent.TimeUnit.SECONDS)
                 return
@@ -149,9 +219,22 @@ class AdapterSupervisorTest {
         override fun close() {
             closed = true
             release.countDown()
+            if (blockCloseUntilReleased) {
+                while (releaseClose.count > 0) {
+                    try {
+                        releaseClose.await()
+                    } catch (_: InterruptedException) {
+                        // 模拟 close 自身无限阻塞, 由监督者的有界等待隔离.
+                    }
+                }
+            }
             if (failClose) throw AssertionError("adapter close failed")
             host?.unregisterBot(TEST_BOT)
         }
+
+        fun releaseBlockedClose() = releaseClose.countDown()
+
+        fun releaseBlockedStart() = releaseStubbornStart.countDown()
     }
 
     private companion object {

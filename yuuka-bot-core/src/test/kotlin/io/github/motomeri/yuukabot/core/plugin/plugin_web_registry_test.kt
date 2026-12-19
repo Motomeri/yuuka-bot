@@ -10,6 +10,7 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -78,10 +79,75 @@ class PluginWebRegistryTest {
         assertTrue(registry.quiesce("web-async", Duration.ofMillis(100)))
     }
 
+    @Test
+    fun `SSE 与流式响应在消费者执行前被拒绝并立即释放名额`() {
+        val sseConsumed = AtomicBoolean(false)
+        val streamConsumed = AtomicBoolean(false)
+        for (mode in listOf("sse", "stream")) {
+            val registry = PluginWebRegistry()
+            registry.open("web-stream", "/", emptyList(), javaClass.classLoader)
+            registry.routesFor("web-stream").register(
+                RouterFunctions.route()
+                    .GET("/sse") {
+                        ServerResponse.sse { builder ->
+                            sseConsumed.set(true)
+                            builder.send("event")
+                        }
+                    }
+                    .GET("/stream") {
+                        ServerResponse.ok().stream { builder ->
+                            streamConsumed.set(true)
+                            builder.write("body")
+                            builder.complete()
+                        }
+                    }
+                    .build(),
+            )
+            val path = "/plugin-web/web-stream/$mode"
+            val request = request(path)
+            val handler = registry.compositeRouter().route(request).orElseThrow()
+            val response = handler.handle(request)
+            assertEquals(500, response.statusCode().value(), path)
+            assertTrue(registry.quiesce("web-stream", Duration.ofMillis(100)), path)
+        }
+        assertFalse(sseConsumed.get(), "被拒绝的 SSE 消费者不得执行")
+        assertFalse(streamConsumed.get(), "被拒绝的流式响应体不得执行")
+    }
+
+    @Test
+    fun `主动 startAsync 的请求名额保留到异步完成`() {
+        val registry = PluginWebRegistry()
+        registry.open("web-start-async", "/", emptyList(), javaClass.classLoader)
+        val asyncRef = AtomicReference<jakarta.servlet.AsyncContext>()
+        registry.routesFor("web-start-async").register(
+            RouterFunctions.route()
+                .GET("/defer") { serverRequest ->
+                    asyncRef.set(serverRequest.servletRequest().startAsync())
+                    ServerResponse.ok().body("started")
+                }
+                .build(),
+        )
+        val request = request("/plugin-web/web-start-async/defer")
+        val handler = registry.compositeRouter().route(request).orElseThrow()
+        handler.handle(request)
+        val async = asyncRef.get()
+        val returned = CountDownLatch(1)
+        val quiesced = AtomicBoolean(false)
+        Thread.ofPlatform().start {
+            quiesced.set(registry.quiesce("web-start-async", Duration.ofSeconds(1)))
+            returned.countDown()
+        }
+        assertFalse(returned.await(100, TimeUnit.MILLISECONDS), "异步上下文未完成时不得判定空闲")
+        async.complete()
+        assertTrue(returned.await(2, TimeUnit.SECONDS), "异步完成监听应释放名额")
+        assertTrue(quiesced.get())
+    }
+
     private fun request(path: String): ServerRequest {
         val servletRequest = MockHttpServletRequest("GET", path).apply {
             requestURI = path
             servletPath = path
+            isAsyncSupported = true
         }
         return ServerRequest.create(servletRequest, emptyList())
     }

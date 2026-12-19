@@ -38,10 +38,13 @@ class HostAuthServiceTest {
         clock.advance(Duration.ofMinutes(4))
         assertFalse(service.validateSessionForRequest(session.id)!!.refreshCookies)
         clock.advance(Duration.ofMinutes(1))
+        val refresh = service.validateSessionForRequest(session.id)!!
+        assertTrue(refresh.refreshCookies, "活跃访问达到刷新阈值时应重发 Cookie")
         assertTrue(
             service.validateSessionForRequest(session.id)!!.refreshCookies,
-            "活跃访问达到刷新阈值时应重发 Cookie",
+            "确认响应写入前重复校验不得提前消耗刷新额度",
         )
+        service.markCookiesIssued(session)
         assertFalse(service.validateSessionForRequest(session.id)!!.refreshCookies)
         clock.advance(Duration.ofMinutes(20))
         assertNotNull(service.validateSession(session.id), "20 分钟内访问应滑动续期")

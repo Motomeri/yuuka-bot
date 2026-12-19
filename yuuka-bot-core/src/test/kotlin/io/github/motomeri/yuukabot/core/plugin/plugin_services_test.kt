@@ -65,6 +65,42 @@ class PluginServicesTest {
     }
 
     @Test
+    fun `作用域 quiesce 阻止新监听回调并等待已开始的同步回调`() {
+        val global = EventBusImpl()
+        val registry = PluginExtensionRegistry(global, PluginWebRegistry())
+        val scope = registry.open("event-quiesce", "/", emptyList(), javaClass.classLoader)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        try {
+            scope.eventBus.subscribe(HostReadyEvent::class.java) {
+                calls.incrementAndGet()
+                entered.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            }
+            val publisher = Thread.ofPlatform().start { global.publish(HostReadyEvent()) }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val quiesceDone = CountDownLatch(1)
+            val warnings = java.util.concurrent.atomic.AtomicReference<List<String>>()
+            Thread.ofPlatform().start {
+                warnings.set(scope.quiesce(Duration.ofMillis(800)))
+                quiesceDone.countDown()
+            }
+            assertTrue(!quiesceDone.await(100, TimeUnit.MILLISECONDS), "旧回调未返回不得判定空闲")
+            global.publish(HostReadyEvent())
+            assertEquals(1, calls.get(), "quiesce 后新事件不得再进入旧插件监听器")
+            release.countDown()
+            publisher.join(1_000)
+            assertTrue(quiesceDone.await(2, TimeUnit.SECONDS))
+            assertTrue(warnings.get().isEmpty(), "回调退出后 quiesce 应成功: ${warnings.get()}")
+            assertEquals(1, calls.get())
+        } finally {
+            release.countDown()
+            registry.revoke("event-quiesce")
+        }
+    }
+
+    @Test
     fun `同键队列在准入时占名且 quiesce 等待所有已受理任务完成`() {
         val scheduler = PluginSchedulerImpl("serial-quiesce")
         val firstStarted = CountDownLatch(1)
@@ -165,6 +201,35 @@ class PluginServicesTest {
                 scheduler.scheduleAtFixedRate(Duration.ofMillis(-1), Duration.ofMillis(1)) { }
             }
         } finally {
+            scheduler.close()
+        }
+    }
+
+    @Test
+    fun `排队中的 submit 被取消时释放准入名额`() {
+        val blockingExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread.ofPlatform().daemon(true).name("scheduler-test-worker").unstarted(runnable)
+        }
+        val scheduler = PluginSchedulerImpl("cancel-unit", blockingExecutor)
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        try {
+            val first = scheduler.submit {
+                firstStarted.countDown()
+                releaseFirst.await(2, TimeUnit.SECONDS)
+                1
+            }
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+            val cancelled = scheduler.submit { 2 }
+            assertTrue(cancelled.cancel(false))
+            Thread.sleep(50)
+            assertEquals(1, scheduler.activeTaskCount, "取消未开始的排队任务后只能剩首个运行任务")
+            releaseFirst.countDown()
+            first.get(2, TimeUnit.SECONDS)
+            assertTrue(scheduler.awaitIdle(Duration.ofSeconds(1)))
+            assertEquals(0, scheduler.activeTaskCount)
+        } finally {
+            releaseFirst.countDown()
             scheduler.close()
         }
     }

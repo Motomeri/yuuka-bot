@@ -23,6 +23,15 @@ data class SamplePluginConfig(
     val nested: Map<String, List<Int>> = emptyMap(),
 )
 
+/** 含可写字段的配置类型必须被拒绝. */
+data class MutableFieldConfig(var threshold: Int = 0)
+
+/** 已知不可变 JDK 值类型应被透明保留. */
+data class JdkImmutableConfig(
+    val file: java.io.File = java.io.File("settings.json"),
+    val charset: java.nio.charset.Charset = Charsets.UTF_8,
+)
+
 class PluginConfigManagerTest {
 
     private val mapper = JsonMapper.builder().build()
@@ -253,14 +262,32 @@ class PluginConfigManagerTest {
             for (index in 1..20_000) holder.replace("v$index", index.toLong())
         }
         repeat(20_000) {
-            val value = holder.current()
-            val revision = holder.revision
+            val snapshot = holder.snapshot()
+            val value = snapshot.value
+            val revision = snapshot.revision
             val valueRevision = value.removePrefix("v").toLong()
-            assertTrue(revision >= valueRevision, "不得出现新 value 配旧 revision: $value/$revision")
+            assertEquals(valueRevision, revision, "快照中的 value 与 revision 必须配对: $value/$revision")
         }
         writer.join(5_000)
         assertEquals("v20000", holder.current())
         assertEquals(20_000, holder.revision)
+    }
+
+    @Test
+    fun `拒绝可变字段并允许 File 与 Charset 等已知不可变值`(@TempDir dir: Path) {
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(MutableFieldConfig(1))
+        }
+        val frozen = PluginConfigManager.ConfigFreezer.freeze(JdkImmutableConfig()) as JdkImmutableConfig
+        assertEquals(java.io.File("settings.json"), frozen.file)
+        assertEquals(Charsets.UTF_8, frozen.charset)
+
+        val manager = PluginConfigManager(dir.resolve("config"))
+        val prepared = manager.prepare(
+            metadata("jdk-config", JdkImmutableConfig::class.java.name),
+            JdkImmutableConfig::class.java.classLoader,
+        )
+        assertEquals(JdkImmutableConfig(), (prepared.typed!!.current() as JdkImmutableConfig))
     }
 
     private fun metadata(id: String, configClass: String?): PluginMetadata {

@@ -161,6 +161,21 @@ object TestPluginBundles {
         return target
     }
 
+    fun buildSlashJar(pluginsDirectory: Path) {
+        Files.createDirectories(pluginsDirectory)
+        buildJar(
+            pluginsDirectory,
+            "it-slash-1.0.0.jar",
+            metadata(
+                id = "it-slash",
+                entrypoint = "it.slash.PluginSlash",
+                dependencies = emptyList(),
+                extra = ""","web":{"basePath":"/","publicPaths":["/public"]}""",
+            ),
+            mapOf("it.slash.PluginSlash" to SLASH_ENTRY),
+        )
+    }
+
     private fun metadata(
         id: String,
         entrypoint: String,
@@ -353,11 +368,12 @@ object TestPluginBundles {
         """
         package it.e;
         import java.util.*;
-        public class EConfig {
-            public String workerName = "it-e-leaked-worker";
-            public boolean enabled = true;
-            public List<String> tags = new ArrayList<>();
-            public EConfig() {}
+        public record EConfig(String workerName, Boolean enabled, List<String> tags) {
+            public EConfig {
+                if (workerName == null) workerName = "it-e-leaked-worker";
+                if (enabled == null) enabled = true;
+                if (tags == null) tags = List.of();
+            }
         }
         """.trimIndent()
 
@@ -375,7 +391,7 @@ object TestPluginBundles {
             @Override protected void onStart(PluginRuntimeContext context) {
                 String worker = "it-e-leaked-worker";
                 if (context.getConfig() != null && context.getConfig().current() instanceof EConfig c) {
-                    worker = c.workerName;
+                    worker = c.workerName();
                 }
                 LOG.info("IT E STARTED worker={}", worker);
                 final String workerName = worker;
@@ -534,6 +550,25 @@ object TestPluginBundles {
         public final class PluginBadDependent extends AbstractYuukaPlugin {
             public PluginBadDependent(PluginWrapper wrapper) { super(wrapper); }
             @Override protected void onStart(PluginRuntimeContext context) {}
+        }
+        """.trimIndent()
+
+    private val SLASH_ENTRY =
+        """
+        package it.slash;
+        import io.github.motomeri.yuukabot.sdk.plugin.*;
+        import org.pf4j.PluginWrapper;
+        import org.springframework.web.servlet.function.*;
+        public final class PluginSlash extends AbstractYuukaPlugin {
+            public PluginSlash(PluginWrapper wrapper) { super(wrapper); }
+            @Override protected void onStart(PluginRuntimeContext context) {
+                RouterFunction<ServerResponse> routes = RouterFunctions.route()
+                    .GET("/public", request -> ServerResponse.ok().body("public-ok"))
+                    .GET("/public/", request -> ServerResponse.ok().body("slash-ok"))
+                    .GET("/greet/{name}", request -> ServerResponse.ok().body(request.pathVariable("name")))
+                    .build();
+                context.getWeb().register(routes);
+            }
         }
         """.trimIndent()
 }

@@ -5,11 +5,13 @@ import org.junit.jupiter.api.io.TempDir
 import org.springframework.boot.SpringApplication
 import org.springframework.core.env.MapPropertySource
 import org.springframework.core.env.StandardEnvironment
+import io.github.motomeri.yuukabot.core.web.HostSecuritySettings
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 
 class HostSecurityPostProcessorTest {
 
@@ -46,6 +48,31 @@ class HostSecurityPostProcessorTest {
         }
         assertEquals("127.0.0.1", environment.getProperty("server.address"))
         assertEquals("false", environment.getProperty("yuuka.auth.cookie-secure", "false"))
+    }
+
+    @Test
+    fun `空或非法布尔覆盖拒绝启动而合法非严格字面量生效`(@TempDir home: Path) {
+        for ((name, raw) in listOf(
+            "yuuka.console.enabled" to "",
+            "yuuka.console.enabled" to "maybe",
+            "yuuka.auth.cookie-secure" to " ",
+            "yuuka.auth.cookie-secure" to "enabled",
+        )) {
+            withHome(home) {
+                assertFailsWith<IllegalStateException>("$name='$raw'") {
+                    runPostProcessor(home, mapOf(name to raw))
+                }
+            }
+        }
+        val environment = withHome(home) {
+            runPostProcessor(
+                home,
+                mapOf("yuuka.console.enabled" to "off", "yuuka.auth.cookie-secure" to "FALSE"),
+            )
+        }
+        val settings = HostSecuritySettings(environment)
+        assertFalse(settings.consoleEnabled)
+        assertFalse(settings.cookieSecure)
     }
 
     private fun <T> withHome(home: Path, block: () -> T): T {
