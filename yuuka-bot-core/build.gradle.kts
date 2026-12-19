@@ -12,5 +12,6 @@ dependencies {
 
     testImplementation(libs.spring.context)
     testImplementation(libs.kotlin.test.junit5)
+    testRuntimeOnly(libs.logback.classic)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
