@@ -37,6 +37,7 @@ import kotlin.test.assertTrue
  * 可消费的窄接入边界.
  */
 @SpringBootTest(
+    properties = ["yuuka.auth.token=test-only-token"],
     classes = [
         YuukaBotApplication::class,
         YuukaBotApplicationTests.ProbeConfiguration::class,

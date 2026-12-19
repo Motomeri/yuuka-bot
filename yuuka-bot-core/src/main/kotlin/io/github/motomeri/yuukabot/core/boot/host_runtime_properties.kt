@@ -8,4 +8,11 @@ package io.github.motomeri.yuukabot.core.boot
 internal object HostRuntimeProperties {
     const val HOME = "yuuka.runtime.home"
     const val LOGS_DIRECTORY = "yuuka.runtime.logsDirectory"
+    const val CONFIG_DIRECTORY = "yuuka.runtime.configDirectory"
+    const val PLUGINS_DIRECTORY = "yuuka.runtime.pluginsDirectory"
+    const val DATA_DIRECTORY = "yuuka.runtime.dataDirectory"
+    const val AUTH_TOKEN_ENV = "yuuka.auth.token-env"
+    const val AUTH_TOKEN = "yuuka.auth.token"
+    const val AUTH_TOKEN_GENERATED = "yuuka.auth.token-generated"
+    const val CONSOLE_ENABLED = "yuuka.console.enabled"
 }

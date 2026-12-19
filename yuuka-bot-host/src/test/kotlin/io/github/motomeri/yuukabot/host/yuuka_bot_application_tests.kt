@@ -24,6 +24,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @SpringBootTest(
+    properties = ["yuuka.auth.token=test-only-token"],
     classes = [
         YuukaBotApplication::class,
         YuukaBotApplicationTests.ProbeConfiguration::class,
@@ -47,10 +48,10 @@ class YuukaBotApplicationTests {
     private lateinit var hostReadyProbe: HostReadyProbe
 
     @Test
-    fun `上下文以非 Web 方式启动并装配空转 Bot 后端`() {
+    fun `上下文以 Servlet 方式启动并装配空转 Bot 后端`() {
         assertTrue(context.isActive)
         assertEquals(
-            "none",
+            "servlet",
             context.environment.getProperty("spring.main.web-application-type"),
         )
         assertTrue(eventBus is EventBusImpl)

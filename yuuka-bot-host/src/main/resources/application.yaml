@@ -2,7 +2,7 @@ spring:
   application:
     name: yuuka-bot
   main:
-    web-application-type: none
+    web-application-type: servlet
     banner-mode: "off"
 
 logging:

@@ -14,10 +14,12 @@ dependencies {
     implementation(libs.jackson.module.kotlin)
     implementation(libs.slf4j.api)
     compileOnly(libs.jakarta.servlet.api)
+    compileOnly(libs.spring.boot.starter.webmvc)
 
     testImplementation(libs.spring.context)
     testImplementation(libs.spring.webmvc)
     testImplementation(libs.jakarta.servlet.api)
+    testImplementation(libs.spring.boot.starter.webmvc)
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.logback.classic)
     testRuntimeOnly(libs.junit.platform.launcher)

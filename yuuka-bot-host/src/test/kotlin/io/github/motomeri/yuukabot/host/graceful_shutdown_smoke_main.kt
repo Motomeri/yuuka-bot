@@ -14,7 +14,11 @@ object GracefulShutdownSmokeMain {
     @JvmStatic
     fun main(args: Array<String>) {
         val context = SpringApplicationBuilder(YuukaBotApplication::class.java)
-            .web(WebApplicationType.NONE)
+            .web(WebApplicationType.SERVLET)
+            .properties(
+                "server.port=0",
+                "yuuka.auth.token=smoke-test-token",
+            )
             .registerShutdownHook(false)
             .run(*args)
         context.close()
