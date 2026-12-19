@@ -122,7 +122,7 @@ internal class ConversationDispatcher<T : Any>(
 
         val deadline = System.nanoTime() + timeout.toNanos()
         idleLock.withLock {
-            while (activeWorkers.get() > 0) {
+            while (activeWorkers.get() > 0 || hasQueuedWork()) {
                 val remainingNanos = deadline - System.nanoTime()
                 if (remainingNanos <= 0) {
                     return false
@@ -167,7 +167,7 @@ internal class ConversationDispatcher<T : Any>(
             Thread.ofVirtual().name(threadName).start {
                 drain(queue)
             }
-        } catch (error: Throwable) {
+        } catch (error: Exception) {
             synchronized(queue.monitor) {
                 queue.running = false
             }
@@ -195,7 +195,19 @@ internal class ConversationDispatcher<T : Any>(
 
                 try {
                     processor(next)
-                } catch (error: Throwable) {
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    logger.warn(
+                        "Conversation worker interrupted, stopping drain loop, thread={}, item={}",
+                        Thread.currentThread().name,
+                        describe(next),
+                        error,
+                    )
+                    synchronized(queue.monitor) {
+                        queue.events.addFirst(next)
+                    }
+                    break
+                } catch (error: Exception) {
                     logger.error(
                         "Unhandled failure in message pipeline worker, thread={}, item={}",
                         Thread.currentThread().name,
@@ -203,14 +215,32 @@ internal class ConversationDispatcher<T : Any>(
                         error,
                     )
                 }
+
+                if (Thread.currentThread().isInterrupted) {
+                    logger.warn(
+                        "Conversation worker observed interrupt, stopping drain loop, thread={}",
+                        Thread.currentThread().name,
+                    )
+                    break
+                }
             }
         } finally {
             synchronized(queue.monitor) {
                 queue.running = false
+                if (queue.events.isEmpty()) {
+                    queues.remove(queue.target, queue)
+                }
             }
             notifyWorkerFinished()
         }
     }
+
+    private fun hasQueuedWork(): Boolean =
+        queues.values.any { queue ->
+            synchronized(queue.monitor) {
+                queue.events.isNotEmpty()
+            }
+        }
 
     private fun notifyWorkerFinished() {
         activeWorkers.decrementAndGet()

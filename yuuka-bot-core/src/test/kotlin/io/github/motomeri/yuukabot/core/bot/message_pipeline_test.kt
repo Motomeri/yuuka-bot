@@ -22,9 +22,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class MessagePipelineTest {
@@ -304,6 +306,96 @@ class MessagePipelineTest {
         assertTrue(fixture.membership.bots(privateTarget).isEmpty())
         assertEquals(0, fixture.membership.trackedObservations())
         assertTrue(fixture.membership.bots(channel).isEmpty())
+    }
+
+    @Test
+    fun `普通监听器异常不会终止工作线程且后续事件继续分发`() {
+        val received = CopyOnWriteArrayList<String>()
+        val fixture = fixture { event ->
+            val messageId = event.messageId.toString()
+            if (messageId == "qq:m-fail") {
+                throw IllegalStateException("business failure")
+            }
+            received += messageId
+        }
+
+        fixture.adapter.host!!.publish(event("qq:m-fail"))
+        fixture.adapter.host!!.publish(event("qq:m-ok"))
+
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(5)))
+        assertEquals(listOf("qq:m-ok"), received.toList())
+        assertEquals(2, fixture.pipeline.dispatchedCount)
+    }
+
+    @Test
+    fun `监听器 Error 不被管线吞掉并传播到工作线程未捕获异常处理`() {
+        val uncaught = CountDownLatch(1)
+        val captured = AtomicReference<Throwable?>()
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        val fixture = fixture { event ->
+            if (event.messageId.toString() == "qq:m-fatal") {
+                throw AssertionError("fatal listener error")
+            }
+        }
+        Thread.setDefaultUncaughtExceptionHandler { _, error ->
+            captured.set(error)
+            uncaught.countDown()
+        }
+
+        try {
+            fixture.adapter.host!!.publish(event("qq:m-fatal"))
+
+            assertTrue(
+                uncaught.await(5, TimeUnit.SECONDS),
+                "AssertionError 应逃出工作线程并由未捕获异常处理接收",
+            )
+            val failure = assertIs<AssertionError>(captured.get())
+            assertEquals("fatal listener error", failure.message)
+            assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(2)))
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        }
+    }
+
+    @Test
+    fun `监听器中断会停止当前事件分发且新的事件使用未中断的新工作线程`() {
+        val received = CopyOnWriteArrayList<String>()
+        val fixture = fixture { event -> received += event.messageId.toString() }
+        val interrupting = fixture.eventBus.subscribe(MessageEvent::class.java, 10) {
+            throw InterruptedException("listener interrupted")
+        }
+
+        fixture.adapter.host!!.publish(event("qq:m-interrupted"))
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(5)))
+        assertTrue(received.isEmpty())
+
+        interrupting.close()
+        fixture.adapter.host!!.publish(event("qq:m-after-interrupt"))
+
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(5)))
+        assertEquals(listOf("qq:m-after-interrupt"), received.toList())
+    }
+
+    @Test
+    fun `调度器隔离普通异常并继续处理后续队列项`() {
+        val received = CopyOnWriteArrayList<String>()
+        val dispatcher = ConversationDispatcher<String>(
+            maxQueueSize = 4,
+            targetOf = { privateTarget },
+            describe = { it },
+            processor = { item ->
+                if (item == "bad") {
+                    throw IllegalStateException("processor failure")
+                }
+                received += item
+            },
+        )
+
+        assertTrue(dispatcher.submit("bad"))
+        assertTrue(dispatcher.submit("good"))
+        assertTrue(dispatcher.awaitIdle(Duration.ofSeconds(5)))
+
+        assertEquals(listOf("good"), received.toList())
     }
 
     private fun fixture(

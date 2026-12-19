@@ -13,8 +13,10 @@ import java.util.concurrent.atomic.AtomicLong
  * 基于不可变发布快照的同步事件总线.
  *
  * 订阅者保存在写时复制的列表中, 发布时按优先级降序与订阅顺序生成快照. 每个监听器单独
- * 隔离异常, 因此一个监听器失败不会中断同一事件的其它监听器. 监听器可重入地订阅,
- * 取消订阅或发布事件; 变更只影响后续发布快照.
+ * 隔离可恢复的 [Exception], 因此普通业务异常不会中断同一事件的其它监听器; JVM 级
+ * [Error] 不在此处吞掉, 交给线程的未捕获异常处理. 监听器抛出 [InterruptedException]
+ * 时恢复当前线程中断标志并结束本次事件的剩余分发. 监听器可重入地订阅, 取消订阅或发布
+ * 事件; 变更只影响后续发布快照.
  */
 class EventBusImpl : EventBus {
 
@@ -47,7 +49,16 @@ class EventBusImpl : EventBus {
 
             try {
                 registration.deliver(event)
-            } catch (error: Throwable) {
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                logger.warn(
+                    "Event listener interrupted, dispatch stopped, typeId={}, priority={}",
+                    event.typeId,
+                    registration.priority,
+                    error,
+                )
+                return
+            } catch (error: Exception) {
                 logger.error(
                     "Event listener failed, typeId={}, priority={}",
                     event.typeId,

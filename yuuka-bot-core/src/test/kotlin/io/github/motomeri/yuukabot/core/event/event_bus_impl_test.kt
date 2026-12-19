@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class EventBusImplTest {
@@ -78,6 +79,42 @@ class EventBusImplTest {
         bus.publish(HostReadyEvent())
 
         assertEquals(listOf("throwing", "global", "normal"), calls)
+    }
+
+    @Test
+    fun `监听器抛出 Error 会向上传播且后续监听器不执行`() {
+        val calls = mutableListOf<String>()
+        bus.subscribe(HostReadyEvent::class.java, 10) {
+            calls += "fatal"
+            throw AssertionError("fatal listener error")
+        }
+        bus.subscribe(HostReadyEvent::class.java) { calls += "after" }
+
+        val error = assertFailsWith<AssertionError> {
+            bus.publish(HostReadyEvent())
+        }
+
+        assertEquals("fatal listener error", error.message)
+        assertEquals(listOf("fatal"), calls)
+    }
+
+    @Test
+    fun `监听器中断会恢复中断标志并结束本次分发`() {
+        val calls = mutableListOf<String>()
+        bus.subscribe(HostReadyEvent::class.java, 10) {
+            calls += "interrupted"
+            throw InterruptedException("listener interrupted")
+        }
+        bus.subscribe(HostReadyEvent::class.java) { calls += "after" }
+
+        try {
+            bus.publish(HostReadyEvent())
+
+            assertTrue(Thread.currentThread().isInterrupted)
+            assertEquals(listOf("interrupted"), calls)
+        } finally {
+            Thread.interrupted()
+        }
     }
 
     @Test
