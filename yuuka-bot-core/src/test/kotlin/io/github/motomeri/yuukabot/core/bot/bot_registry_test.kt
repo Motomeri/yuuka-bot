@@ -43,6 +43,7 @@ class BotRegistryTest {
         val connection = registry.openConnection("adapter-qq", adapter) {}
 
         connection.registerBot(alice, "Yuuka")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val info = assertNotNull(registry.binding(alice)).info
         assertEquals(alice, info.botId)
@@ -62,12 +63,14 @@ class BotRegistryTest {
         val adapter = FakeBotAdapter()
         val connection = registry.openConnection("adapter-qq", adapter) {}
         connection.registerBot(alice, "Old")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         val firstConnectedAt = clock.instant()
 
         clock.advance(Duration.ofSeconds(30))
         val newCapabilities = AdapterCapabilities(setOf(NamespacedIdentifier("common", "text")))
         adapter.capabilities = newCapabilities
         connection.registerBot(alice, "New")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val info = assertNotNull(registry.binding(alice)).info
         assertEquals(alice, info.botId)
@@ -87,6 +90,7 @@ class BotRegistryTest {
         )
         adapter.capabilities = AdapterCapabilities(supportedSegments = mutableSegments)
         connection.registerBot(alice, "Yuuka")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         mutableSegments += NamespacedIdentifier("common", "at")
 
@@ -99,9 +103,11 @@ class BotRegistryTest {
         val adapter = FakeBotAdapter()
         val connection = registry.openConnection("adapter-qq", adapter) {}
         connection.registerBot(alice, "Yuuka")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         clock.advance(Duration.ofSeconds(5))
 
         connection.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val offlineInfo = assertNotNull(registry.binding(alice)).info
         assertFalse(offlineInfo.online)
@@ -113,6 +119,7 @@ class BotRegistryTest {
 
         clock.advance(Duration.ofSeconds(5))
         connection.registerBot(alice, "Yuuka")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val onlineInfo = assertNotNull(registry.binding(alice)).info
         assertTrue(onlineInfo.online)
@@ -121,7 +128,9 @@ class BotRegistryTest {
         assertEquals(clock.instant(), onlineEvents.last().occurredAt)
 
         connection.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         connection.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertEquals(2, offlineEvents.size)
     }
 
@@ -130,12 +139,15 @@ class BotRegistryTest {
         val originalAdapter = FakeBotAdapter()
         val original = registry.openConnection("adapter-qq", originalAdapter) {}
         original.registerBot(alice, "Original")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val otherAdapter = FakeBotAdapter()
         val otherConnection = registry.openConnection("adapter-qq", otherAdapter) {}
         otherConnection.registerBot(alice, "Intruder")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         val otherPluginConnection = registry.openConnection("another-plugin", otherAdapter) {}
         otherPluginConnection.registerBot(alice, "Intruder")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val info = assertNotNull(registry.binding(alice)).info
         assertEquals("Original", info.displayName)
@@ -144,7 +156,9 @@ class BotRegistryTest {
         assertEquals(1, onlineEvents.size)
 
         otherConnection.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         otherConnection.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertTrue(assertNotNull(registry.binding(alice)).info.online)
         assertFalse(registry.isOwnedBy(alice, "adapter-qq", otherConnection.connectionId))
         assertTrue(offlineEvents.isEmpty())
@@ -156,7 +170,9 @@ class BotRegistryTest {
         val connection = registry.openConnection("adapter-qq", adapter) {}
 
         connection.registerBot(BotId.parse("discord:10001"), "Wrong platform")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         connection.registerBot(alice, "   ")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertNull(registry.binding(BotId.parse("discord:10001")))
         assertNull(registry.binding(alice))
@@ -180,12 +196,16 @@ class BotRegistryTest {
         val adapter = FakeBotAdapter()
         val connection = registry.openConnection("adapter-qq", adapter) {}
         connection.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         connection.registerBot(bob, "Bob")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         clock.advance(Duration.ofSeconds(1))
 
         connection.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         val firstOffline = clock.instant()
         connection.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertEquals(2, offlineEvents.size)
         assertEquals(setOf(alice, bob), offlineEvents.map { it.botId }.toSet())
@@ -196,7 +216,9 @@ class BotRegistryTest {
         assertNull(registry.binding(bob))
 
         connection.registerBot(alice, "Again")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         connection.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertTrue(offlineEvents.size == 2)
         assertNull(registry.binding(alice))
         assertTrue(connection.closed.get())
@@ -207,9 +229,12 @@ class BotRegistryTest {
         val first = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         val second = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         first.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         second.registerBot(bob, "Bob")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         first.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertNull(registry.binding(alice))
         assertTrue(registry.binding(bob)!!.info.online)
@@ -230,11 +255,13 @@ class BotRegistryTest {
             ready.countDown()
             start.await()
             connectionA.registerBot(alice, "A")
+            registry.awaitEventDelivery(Duration.ofSeconds(2))
         }
         pool.execute {
             ready.countDown()
             start.await()
             connectionB.registerBot(alice, "B")
+            registry.awaitEventDelivery(Duration.ofSeconds(2))
         }
 
         try {
@@ -258,12 +285,15 @@ class BotRegistryTest {
         val firstAdapter = FakeBotAdapter()
         val first = registry.openConnection("adapter-qq", firstAdapter) {}
         first.registerBot(alice, "Before reconnect")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         first.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val replacementAdapter = FakeBotAdapter()
         val replacement = registry.openConnection("adapter-qq", replacementAdapter) {}
         assertNotEquals(first.connectionId, replacement.connectionId)
         replacement.registerBot(alice, "After reconnect")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val info = assertNotNull(registry.binding(alice)).info
         assertEquals(replacement.connectionId, info.connectionId)
@@ -273,7 +303,9 @@ class BotRegistryTest {
         assertEquals(1, offlineEvents.size)
 
         first.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         first.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val unchanged = assertNotNull(registry.binding(alice)).info
         assertEquals(replacement.connectionId, unchanged.connectionId)
@@ -286,17 +318,21 @@ class BotRegistryTest {
     fun `关闭连接移除离线绑定但不重复发布离线事件并允许同插件接管`() {
         val first = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         first.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         first.unregisterBot(alice)
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertEquals(1, offlineEvents.size)
         assertFalse(assertNotNull(registry.binding(alice)).info.online)
 
         first.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertNull(registry.binding(alice))
         assertEquals(1, offlineEvents.size)
 
         val replacement = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         replacement.registerBot(alice, "Replacement")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertEquals(2, onlineEvents.size)
         assertEquals(replacement.connectionId, assertNotNull(registry.binding(alice)).info.connectionId)
     }
@@ -305,21 +341,28 @@ class BotRegistryTest {
     fun `连接关闭后其它插件不能抢占租约直到原插件释放`() {
         val first = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         first.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         first.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val otherPlugin = registry.openConnection("another-plugin", FakeBotAdapter()) {}
         otherPlugin.registerBot(alice, "Intruder")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertNull(registry.binding(alice))
         assertTrue(onlineEvents.size == 1)
 
         val samePlugin = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         samePlugin.registerBot(alice, "Replacement")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertTrue(assertNotNull(registry.binding(alice)).info.online)
 
         samePlugin.close()
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertEquals(1, registry.releasePlugin("adapter-qq"))
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         otherPlugin.registerBot(alice, "Now allowed")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertEquals("another-plugin", assertNotNull(registry.binding(alice)).info.adapterPluginId)
         assertEquals(3, onlineEvents.size)
@@ -330,9 +373,12 @@ class BotRegistryTest {
         val firstAdapter = FakeBotAdapter()
         val first = registry.openConnection("adapter-qq", firstAdapter) {}
         first.registerBot(alice, "Alice")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         first.registerBot(bob, "Bob")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         val released = registry.releasePlugin("adapter-qq")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
 
         assertEquals(2, released)
         assertTrue(first.closed.get())
@@ -343,7 +389,9 @@ class BotRegistryTest {
 
         val otherPlugin = registry.openConnection("another-plugin", FakeBotAdapter()) {}
         otherPlugin.registerBot(alice, "Next owner")
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
         assertTrue(assertNotNull(registry.binding(alice)).info.online)
         assertEquals(0, registry.releasePlugin("adapter-qq"))
+        registry.awaitEventDelivery(Duration.ofSeconds(2))
     }
 }

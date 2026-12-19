@@ -46,6 +46,7 @@ class BotRegistryBoundaryTest {
         registerThread.join(2_000)
         closeThread.join(2_000)
         assertFalse(registerThread.isAlive || closeThread.isAlive)
+        assertTrue(registry.awaitEventDelivery(java.time.Duration.ofSeconds(2)))
         assertEquals(
             listOf<Class<*>>(BotOnlineEvent::class.java, BotOfflineEvent::class.java),
             bus.published.map { it.javaClass },
@@ -88,6 +89,57 @@ class BotRegistryBoundaryTest {
         old.publish(event)
         assertEquals(1, oldPublishCalls.get(), "关闭/接管后的旧连接发布必须被拒绝")
         replacement.close()
+    }
+
+    @Test
+    fun `阻塞上线监听器时关闭与租约回收仍有界且可接管`() {
+        val bus = BlockingOnlineEventBus()
+        val registry = BotRegistry(bus)
+        val connection = registry.openConnection("it-adapter", DummyAdapter()) { }
+        connection.registerBot(TEST_BOT, "Old")
+        assertTrue(bus.onlineEntered.await(2, TimeUnit.SECONDS))
+        val startedAt = System.nanoTime()
+        registry.releasePlugin("it-adapter")
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assertTrue(elapsedMs < 1_000, "close/release 不得等待同步监听器: ${elapsedMs}ms")
+        assertTrue(registry.onlineBotInfos("test").isEmpty())
+        val replacement = registry.openConnection("new-adapter", DummyAdapter()) { }
+        replacement.registerBot(TEST_BOT, "New")
+        assertEquals("new-adapter", registry.onlineBotInfos("test").single().adapterPluginId)
+        bus.releaseOnline.countDown()
+        assertTrue(registry.awaitEventDelivery(java.time.Duration.ofSeconds(2)))
+        replacement.close()
+        assertTrue(registry.awaitEventDelivery(java.time.Duration.ofSeconds(2)))
+    }
+
+    @Test
+    fun `监听器 AssertionError 交给错误入口且 drainer 可继续发布后续事件`() {
+        val bus = EventBusImpl()
+        val captured = java.util.concurrent.atomic.AtomicReference<Throwable>()
+        val errorLatch = CountDownLatch(1)
+        val registry = BotRegistry(bus, eventErrorHandler = {
+            captured.set(it)
+            errorLatch.countDown()
+        })
+        val delivered = CopyOnWriteArrayList<BotId>()
+        var failOnce = true
+        bus.subscribe(BotOnlineEvent::class.java) {
+            if (failOnce) {
+                failOnce = false
+                throw AssertionError("listener fatal")
+            }
+        }
+        bus.subscribe(BotOnlineEvent::class.java) { delivered += it.botId }
+        val connection = registry.openConnection("it-adapter", DummyAdapter()) { }
+        connection.registerBot(TEST_BOT, "First")
+        assertTrue(errorLatch.await(2, TimeUnit.SECONDS))
+        assertTrue(captured.get() is AssertionError)
+        val second = BotId.parse("test:1002")
+        connection.registerBot(second, "Second")
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (second !in delivered && System.nanoTime() < deadline) Thread.sleep(5)
+        assertTrue(second in delivered, "Error 后后续事件仍必须送达")
+        connection.close()
     }
 
     private class BlockingOnlineEventBus : EventBus {

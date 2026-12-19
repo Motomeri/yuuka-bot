@@ -170,6 +170,42 @@ class AdapterSupervisorTest {
         assertTrue(registry.onlineBotInfos("test").isEmpty(), "迟到注册必须被已关闭连接拒绝")
     }
 
+    @Test
+    fun `零宽限与调用线程预中断的顽固启动仍进入隔离监督`() {
+        for (preInterrupt in listOf(false, true)) {
+            val registry = BotRegistry(EventBusImpl())
+            val supervisor = AdapterSupervisor(
+                factory(registry), registry,
+                startTimeout = Duration.ofMillis(60),
+                closeTimeout = Duration.ofMillis(100),
+                startCancellationGrace = Duration.ZERO,
+            )
+            val adapter = FakeAdapter(ignoreInterruptStart = true)
+            if (preInterrupt) Thread.currentThread().interrupt()
+            try {
+                if (preInterrupt) {
+                    assertFailsWith<InterruptedException> {
+                        supervisor.start("it-adapter", mapOf("stubborn" to AdapterProvider { adapter }))
+                    }
+                    assertTrue(Thread.interrupted(), "抛出前必须恢复调用线程中断标志")
+                } else {
+                    assertFailsWith<IllegalStateException> {
+                        supervisor.start("it-adapter", mapOf("stubborn" to AdapterProvider { adapter }))
+                    }
+                }
+                assertTrue(supervisor.quarantinedStartCount() >= 1)
+                adapter.releaseBlockedStart()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (supervisor.quarantinedStartCount() > 0 && System.nanoTime() < deadline) Thread.sleep(10)
+                assertEquals(0, supervisor.quarantinedStartCount())
+            } finally {
+                Thread.interrupted()
+                adapter.releaseBlockedStart()
+                adapter.releaseBlockedClose()
+            }
+        }
+    }
+
     private fun factory(registry: BotRegistry): BotConnectionFactory = object : BotConnectionFactory {
         override fun open(owner: AdapterOwner, adapter: BotAdapter): BotConnection =
             registry.openConnection(owner.pluginId, adapter) { }

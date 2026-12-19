@@ -290,6 +290,18 @@ class PluginConfigManagerTest {
         assertEquals(JdkImmutableConfig(), (prepared.typed!!.current() as JdkImmutableConfig))
     }
 
+    @Test
+    fun `可变字段配置写入校验拒绝且文件不落盘`(@TempDir dir: Path) {
+        val manager = PluginConfigManager(dir.resolve("config"))
+        val meta = metadata("mutable-config", MutableFieldConfig::class.java.name)
+        val root = tools.jackson.databind.json.JsonMapper.builder().build()
+            .createObjectNode().put("threshold", 7)
+        assertFailsWith<ConfigBindingException> {
+            manager.writeValidated(meta, dir.resolve("unused.jar"), MutableFieldConfig::class.java.classLoader, root)
+        }
+        assertFalse(java.nio.file.Files.exists(dir.resolve("config/mutable-config.json")))
+    }
+
     private fun metadata(id: String, configClass: String?): PluginMetadata {
         val config = if (configClass == null) "" else ""","config":{"class":"$configClass"}"""
         return PluginMetadataParser.parse(

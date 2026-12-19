@@ -83,7 +83,7 @@ class BotConnectionFactoryIntegrationTests {
             val firstInfo = assertNotNull(botBus.bot(botId))
             assertEquals(owner.pluginId, firstInfo.adapterPluginId)
             assertEquals(firstConnection.connectionId, firstInfo.connectionId)
-            assertTrue(onlineEvents.any { it.botId == botId })
+            awaitTrue { onlineEvents.any { it.botId == botId } }
 
             val inbound = MessageEvent(
                 sourceBotId = botId,
@@ -108,9 +108,7 @@ class BotConnectionFactoryIntegrationTests {
             firstAdapter.close()
             assertTrue(firstAdapter.closed)
             assertNull(botBus.bot(botId))
-            assertTrue(
-                offlineEvents.any { it.botId == botId && it.reason == "connection closed" },
-            )
+            awaitTrue { offlineEvents.any { it.botId == botId && it.reason == "connection closed" } }
             firstConnection.registerBot(botId, "Closed old connection")
             firstConnection.publish(
                 inbound.copy(messageId = MessageId.parse("qq:in-closed")),
@@ -132,6 +130,12 @@ class BotConnectionFactoryIntegrationTests {
             replacementConnection?.close()
             subscriptions.forEach { it.close() }
         }
+    }
+
+    private fun awaitTrue(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (!condition() && System.nanoTime() < deadline) Thread.sleep(5)
+        assertTrue(condition(), "asynchronous event was not delivered before timeout")
     }
 
     private class ReferenceAdapter : BotAdapter {

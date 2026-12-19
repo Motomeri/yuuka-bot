@@ -115,7 +115,7 @@ class PluginWebRegistryTest {
     }
 
     @Test
-    fun `主动 startAsync 的请求名额保留到异步完成`() {
+    fun `主动 startAsync 在进入插件 handler 前被明确拒绝并立即释放名额`() {
         val registry = PluginWebRegistry()
         registry.open("web-start-async", "/", emptyList(), javaClass.classLoader)
         val asyncRef = AtomicReference<jakarta.servlet.AsyncContext>()
@@ -129,18 +129,10 @@ class PluginWebRegistryTest {
         )
         val request = request("/plugin-web/web-start-async/defer")
         val handler = registry.compositeRouter().route(request).orElseThrow()
-        handler.handle(request)
-        val async = asyncRef.get()
-        val returned = CountDownLatch(1)
-        val quiesced = AtomicBoolean(false)
-        Thread.ofPlatform().start {
-            quiesced.set(registry.quiesce("web-start-async", Duration.ofSeconds(1)))
-            returned.countDown()
-        }
-        assertFalse(returned.await(100, TimeUnit.MILLISECONDS), "异步上下文未完成时不得判定空闲")
-        async.complete()
-        assertTrue(returned.await(2, TimeUnit.SECONDS), "异步完成监听应释放名额")
-        assertTrue(quiesced.get())
+        val response = handler.handle(request)
+        assertEquals(500, response.statusCode().value())
+        kotlin.test.assertNull(asyncRef.get(), "startAsync 必须失败且不能创建异步上下文")
+        assertTrue(registry.quiesce("web-start-async", Duration.ofMillis(100)))
     }
 
     private fun request(path: String): ServerRequest {
