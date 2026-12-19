@@ -15,7 +15,9 @@ import kotlin.random.Random
  *
  * 随机路由先按目标类型确定候选范围, 逐个执行适配器预检, 再按消息段能力过滤, 最后在
  * 剩余候选中均匀随机选择一个发送. 指定 Bot 路由绕过随机与群成员观察, 但仍校验平台,
- * 能力与适配器预检. 预检不是最终事实; 适配器发送结果原样返回, 宿主不重试或回退.
+ * 能力与适配器预检. 显式预检拒绝保留 [SendCheck.Denied.reason], 预检抛出异常时映射为
+ * [SendFailure.PLATFORM_ERROR] 并保留异常原因; 存在其它允许候选时忽略故障候选.
+ * 预检不是最终事实; 适配器发送结果原样返回, 宿主不重试或回退.
  *
  * @param botRegistry 提供在线 Bot 与适配器引用快照.
  * @param membership 群聊与频道的 Bot 观察.
@@ -44,16 +46,29 @@ internal class SendRouter(
             binding to checkSend(binding, target)
         }
         val allowed = checkResults
-            .filter { (_, check) -> check == SendCheck.Allowed }
+            .filter { (_, check) -> check is PrecheckOutcome.Allowed }
             .map { (binding, _) -> binding }
         if (allowed.isEmpty()) {
-            val firstDenied = checkResults.firstNotNullOfOrNull { (_, check) ->
-                check as? SendCheck.Denied
+            val precheckFailure = checkResults.firstNotNullOfOrNull { (_, check) ->
+                (check as? PrecheckOutcome.Thrown)?.error
             }
+            if (precheckFailure != null) {
+                return failedBeforeSend(
+                    target = target,
+                    reason = SendFailure.PLATFORM_ERROR,
+                    detail = precheckFailure.message ?: precheckFailure.javaClass.simpleName,
+                    cause = precheckFailure,
+                )
+            }
+            val firstDenied = checkNotNull(
+                checkResults.firstNotNullOfOrNull { (_, check) ->
+                    (check as? PrecheckOutcome.Denied)?.check
+                },
+            )
             return failedBeforeSend(
                 target = target,
-                reason = SendFailure.NOT_SENDABLE,
-                detail = firstDenied?.message ?: firstDenied?.reason?.name,
+                reason = firstDenied.reason,
+                detail = firstDenied.message,
             )
         }
 
@@ -107,13 +122,21 @@ internal class SendRouter(
             )
         }
 
-        return when (val check = checkSend(binding, target)) {
-            SendCheck.Allowed -> dispatch(binding, target, message)
-            is SendCheck.Denied -> failedBeforeSend(
+        return when (val outcome = checkSend(binding, target)) {
+            PrecheckOutcome.Allowed -> dispatch(binding, target, message)
+            is PrecheckOutcome.Denied -> failedBeforeSend(
                 target = target,
-                reason = SendFailure.NOT_SENDABLE,
+                reason = outcome.check.reason,
                 botId = botId,
-                detail = check.message ?: check.reason.name,
+                detail = outcome.check.message,
+            )
+
+            is PrecheckOutcome.Thrown -> failedBeforeSend(
+                target = target,
+                reason = SendFailure.PLATFORM_ERROR,
+                botId = botId,
+                detail = outcome.error.message ?: outcome.error.javaClass.simpleName,
+                cause = outcome.error,
             )
         }
     }
@@ -155,9 +178,12 @@ internal class SendRouter(
         }
     }
 
-    private fun checkSend(binding: BotBinding, target: MessageTarget): SendCheck {
+    private fun checkSend(binding: BotBinding, target: MessageTarget): PrecheckOutcome {
         return try {
-            binding.adapter.checkSend(binding.info.botId, target)
+            when (val check = binding.adapter.checkSend(binding.info.botId, target)) {
+                SendCheck.Allowed -> PrecheckOutcome.Allowed
+                is SendCheck.Denied -> PrecheckOutcome.Denied(check)
+            }
         } catch (error: Exception) {
             logger.warn(
                 "Adapter send precheck threw, botId={}, target={}, reason={}",
@@ -166,10 +192,7 @@ internal class SendRouter(
                 error.message ?: error.javaClass.simpleName,
                 error,
             )
-            SendCheck.Denied(
-                reason = SendFailure.PLATFORM_ERROR,
-                message = error.message,
-            )
+            PrecheckOutcome.Thrown(error)
         }
     }
 
@@ -265,15 +288,27 @@ internal class SendRouter(
         reason: SendFailure,
         botId: BotId? = null,
         detail: String? = null,
+        cause: Throwable? = null,
     ): SendResult.Failed {
-        logger.warn(
-            "Bot send rejected before adapter dispatch, botId={}, target={}, reason={}, detail={}",
-            botId,
-            target,
-            reason,
-            detail,
-        )
-        return SendResult.Failed(reason = reason, message = detail)
+        if (cause != null) {
+            logger.warn(
+                "Bot send rejected before adapter dispatch, botId={}, target={}, reason={}, detail={}",
+                botId,
+                target,
+                reason,
+                detail,
+                cause,
+            )
+        } else {
+            logger.warn(
+                "Bot send rejected before adapter dispatch, botId={}, target={}, reason={}, detail={}",
+                botId,
+                target,
+                reason,
+                detail,
+            )
+        }
+        return SendResult.Failed(reason = reason, message = detail, cause = cause)
     }
 
     private fun failedBeforeSend(
@@ -294,6 +329,14 @@ internal class SendRouter(
         data class Ready(val bindings: List<BotBinding>) : CandidateSelection
 
         data class Failed(val failure: CandidateFailure) : CandidateSelection
+    }
+
+    private sealed interface PrecheckOutcome {
+        data object Allowed : PrecheckOutcome
+
+        data class Denied(val check: SendCheck.Denied) : PrecheckOutcome
+
+        data class Thrown(val error: Exception) : PrecheckOutcome
     }
 
     private companion object {

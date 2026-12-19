@@ -86,7 +86,7 @@ class SendRouterTest {
     }
 
     @Test
-    fun `所有在线 Bot 预检拒绝时返回 NOT_SENDABLE 且不发送`() {
+    fun `所有在线 Bot 明确拒绝时保留首个具体原因且不发送`() {
         val fixture = Fixture()
         val first = fixture.addBot("qq:10001")
         first.adapter.checkSendHandler = { _, _ ->
@@ -100,7 +100,7 @@ class SendRouterTest {
         val result = fixture.botBus.send(privateTarget, Message.text("hello"))
 
         val failed = assertIs<SendResult.Failed>(result)
-        assertEquals(SendFailure.NOT_SENDABLE, failed.reason)
+        assertEquals(SendFailure.RATE_LIMITED, failed.reason)
         assertEquals("muted first", failed.message)
         assertTrue(first.adapter.sendRequests.isEmpty())
         assertTrue(second.adapter.sendRequests.isEmpty())
@@ -341,18 +341,18 @@ class SendRouterTest {
     }
 
     @Test
-    fun `sendVia 预检拒绝返回 NOT_SENDABLE 并保留适配器说明`() {
+    fun `sendVia 预检拒绝保留其具体原因与适配器说明`() {
         val fixture = Fixture()
         val bot = fixture.addBot("qq:10001")
         bot.adapter.checkSendHandler = { _, _ ->
-            SendCheck.Denied(SendFailure.NOT_SENDABLE, "muted by admin")
+            SendCheck.Denied(SendFailure.RATE_LIMITED, "rate limited by platform")
         }
 
         val result = fixture.botBus.sendVia(bot.botId, privateTarget, Message.text("hello"))
 
         val failed = assertIs<SendResult.Failed>(result)
-        assertEquals(SendFailure.NOT_SENDABLE, failed.reason)
-        assertEquals("muted by admin", failed.message)
+        assertEquals(SendFailure.RATE_LIMITED, failed.reason)
+        assertEquals("rate limited by platform", failed.message)
         assertEquals(1, bot.adapter.checkRequests.size)
         assertTrue(bot.adapter.sendRequests.isEmpty())
     }
@@ -427,7 +427,7 @@ class SendRouterTest {
     }
 
     @Test
-    fun `适配器预检与发送抛出异常均被隔离并映射为失败结果`() {
+    fun `适配器预检与发送抛出异常均被隔离并保留 PLATFORM_ERROR 原因`() {
         val fixture = Fixture()
         val bot = fixture.addBot("qq:10001")
         val precheckCause = IllegalStateException("precheck boom")
@@ -436,8 +436,9 @@ class SendRouterTest {
         val rejected = fixture.botBus.send(privateTarget, Message.text("hello"))
 
         val precheckFailed = assertIs<SendResult.Failed>(rejected)
-        assertEquals(SendFailure.NOT_SENDABLE, precheckFailed.reason)
+        assertEquals(SendFailure.PLATFORM_ERROR, precheckFailed.reason)
         assertEquals("precheck boom", precheckFailed.message)
+        assertSame(precheckCause, precheckFailed.cause)
         assertTrue(bot.adapter.sendRequests.isEmpty())
 
         bot.adapter.checkSendHandler = { _, _ -> SendCheck.Allowed }
@@ -453,6 +454,68 @@ class SendRouterTest {
         assertSame(sendCause, sendFailed.cause)
         assertEquals(1, bot.adapter.sendRequests.size)
         assertEquals(2, bot.adapter.checkRequests.size)
+    }
+
+    @Test
+    fun `sendVia 预检抛出异常返回 PLATFORM_ERROR 并携带原因`() {
+        val fixture = Fixture()
+        val bot = fixture.addBot("qq:10001")
+        val cause = IllegalStateException("precheck unavailable")
+        bot.adapter.checkSendHandler = { _, _ -> throw cause }
+
+        val result = fixture.botBus.sendVia(bot.botId, privateTarget, Message.text("hello"))
+
+        val failed = assertIs<SendResult.Failed>(result)
+        assertEquals(SendFailure.PLATFORM_ERROR, failed.reason)
+        assertEquals("precheck unavailable", failed.message)
+        assertSame(cause, failed.cause)
+        assertEquals(1, bot.adapter.checkRequests.size)
+        assertTrue(bot.adapter.sendRequests.isEmpty())
+    }
+
+    @Test
+    fun `随机路由忽略预检故障候选并在健康候选中发送`() {
+        val fixture = Fixture()
+        val broken = fixture.addBot("qq:10001")
+        broken.adapter.checkSendHandler = { _, _ ->
+            throw IllegalStateException("precheck unavailable")
+        }
+        val healthy = fixture.addBot("qq:10002")
+        val expectedMessageId = MessageId.parse("qq:healthy-out")
+        healthy.adapter.sendHandler = { _, _, _ -> SendResult.Sent(expectedMessageId) }
+        val message = Message.text("hello")
+
+        val result = fixture.botBus.send(privateTarget, message)
+
+        assertEquals(SendResult.Sent(expectedMessageId), result)
+        assertEquals(1, broken.adapter.checkRequests.size)
+        assertTrue(broken.adapter.sendRequests.isEmpty())
+        assertEquals(1, healthy.adapter.checkRequests.size)
+        assertEquals(
+            listOf(SendRequest(healthy.botId, privateTarget, message)),
+            healthy.adapter.sendRequests.toList(),
+        )
+    }
+
+    @Test
+    fun `随机路由的候选均预检失败且同时存在拒绝时优先报告 PLATFORM_ERROR`() {
+        val fixture = Fixture()
+        val denied = fixture.addBot("qq:10001")
+        denied.adapter.checkSendHandler = { _, _ ->
+            SendCheck.Denied(SendFailure.RATE_LIMITED, "slow down")
+        }
+        val broken = fixture.addBot("qq:10002")
+        val cause = IllegalStateException("precheck unavailable")
+        broken.adapter.checkSendHandler = { _, _ -> throw cause }
+
+        val result = fixture.botBus.send(privateTarget, Message.text("hello"))
+
+        val failed = assertIs<SendResult.Failed>(result)
+        assertEquals(SendFailure.PLATFORM_ERROR, failed.reason)
+        assertEquals("precheck unavailable", failed.message)
+        assertSame(cause, failed.cause)
+        assertTrue(denied.adapter.sendRequests.isEmpty())
+        assertTrue(broken.adapter.sendRequests.isEmpty())
     }
 
     @Test

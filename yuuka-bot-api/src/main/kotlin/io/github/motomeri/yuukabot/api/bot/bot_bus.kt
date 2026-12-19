@@ -40,6 +40,8 @@ interface BotBus {
      *
      * 私聊从同平台在线且预检允许的 Bot 中选择; 群聊与频道仅从该会话中被观察到的在线 Bot 中
      * 选择. 候选为空, 预检拒绝, 能力不支持或适配器失败时返回对应失败结果, 不自动重试.
+     * 预检显式拒绝时失败原因沿用 `SendCheck.Denied.reason`; 预检抛出异常时返回
+     * `Failed(PLATFORM_ERROR)` 并在 `cause` 保留异常. 存在其它可发送候选时忽略故障候选.
      *
      * @param target 接收消息的会话.
      * @param message 要发送的消息.
@@ -50,7 +52,8 @@ interface BotBus {
     /**
      * 绕过随机选择, 通过指定 Bot 发送.
      *
-     * 仍执行相同的在线, 可发送性与消息段能力预检, 不在失败后切换其它 Bot.
+     * 仍执行相同的在线, 可发送性与消息段能力预检, 不在失败后切换其它 Bot. 预检显式拒绝
+     * 保留其具体原因; 预检抛出异常时返回 `Failed(PLATFORM_ERROR)` 并保留 `cause`.
      *
      * @param botId 执行发送的 Bot 标识.
      * @param target 接收消息的会话.
