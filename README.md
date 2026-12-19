@@ -20,9 +20,9 @@
 - `YuukaPluginClassLoader` 拒绝 `core.*` / `host.*` / `org.springframework.boot.*`，共享契约、Kotlin、Spring、Jackson、PF4J 与 Slf4j 白名单严格父优先。
 - 每插件一个 `AnnotationConfigApplicationContext`，parent 为只读 `MultiParentApplicationContext`：直接依赖声明顺序优先于宿主，支持按类型/名称、`@Qualifier`、`ObjectProvider` 与传递依赖 Bean 可见性。
 - 生命周期全部由 `PluginLifecycleCoordinator` 单写者串行执行：启动自动加载全部合法插件；`load` 递归加载必需依赖；`unload` 逆拓扑卸载必需/可选依赖方子树；`reload` 重读 JAR、重建类加载器与子容器；不可卸载插件及其依赖方被拒绝。
-- 插件作用域服务：事件总线（全局与私有配置事件隔离，订阅随作用域自动注销；同步监听回调纳入 `quiesce` 准入/在途计数）、调度器（命名虚拟线程、同键串行、周期任务；准入与在途计数原子化，排队 Future 取消释放名额）、函数式 Web 路由（统一前缀、TCCL、匹配即占名、SSE/流式/async 响应显式拒绝、主动 `startAsync()` 的名额保持到异步完成、公开白名单）、SPI 收集与 Codec 动态注册。
-- 适配器编排：`AdapterSupervisor` 在不可卸载插件启动时收集 `AdapterProvider`，经受信 `AdapterOwner`/`BotConnectionFactory` 创建并启动 `BotAdapter`；`start` 在命名虚拟线程执行并默认有界等待 30 秒，超时先中断/宽限，仍未退出则隔离监督、等线程实际退出后补关。`close` 同样在独立线程有界等待（默认 5 秒），无论插件是否返回都继续关闭连接并 `BotRegistry.releasePlugin`。Bot 注册/离线的有序事件由注册表锁内入队、单一 drainer 按状态顺序发布；连接发布的归属检查与关闭互斥。宿主仍不包含任何真实适配器实现。
-- 配置：类型化快照严格绑定、**始终提供**原始只读 `ConfigView`（缺失文件为空对象）、深冻结（拒绝数组/原子数值/可写字段等可变类型，支持递归 Pair/Triple、Java record 重建及 File/Charset/Pattern/时间等已知不可变值）、JSON Pointer diff、全有或全无的全量重载、仅向变化插件私有广播；`PluginConfig.snapshot()` 一次返回配对的 `ConfigSnapshot(value, revision)`，`current()/revision` 保持兼容。配置写回使用临时文件 + 原子移动。
+- 插件作用域服务：事件总线（订阅随作用域自动注销；`quiesce` 与直接 `close/revoke` 都先关闭回调准入并有界等待在途，失败回滚不再绕过）、调度器（准入与在途计数原子化；`Future.cancel` 与任务进入互斥，取消未运行任务释名、运行中只由任务体 finally 释放；同键串行使用显式 lane，关闭拒绝/回收未开始项且不提前释放运行项）、函数式 Web 路由（统一前缀、TCCL、匹配即占名；SSE/流式/async 响应拒绝；handler 前包装请求禁止 `startAsync()`，不支持的异步代码无法启动、不会提前释放名额）、SPI 收集与 Codec 动态注册。
+- 适配器编排：`AdapterSupervisor` 在不可卸载插件启动时收集 `AdapterProvider`，经受信 `AdapterOwner`/`BotConnectionFactory` 创建并启动 `BotAdapter`；`start` 在命名虚拟线程默认有界等待 30 秒，超时先中断/宽限（零宽限也检查存活），仍未退出或调用线程预中断时建立隔离监督并在退出后补关。`close` 同样在独立线程默认有界等待 5 秒，按适配器单飞、有超时隔离计数与 reaper；stop 被中断也逐项关闭全部适配器并最后恢复中断。Bot 注册/离线事件由状态锁入队，独立单一后台 daemon drainer 异步按序发布，慢监听器不阻塞连接关闭或租约回收；仅异常级发布失败记录，Error 交给错误入口并保持后续 drainer 可用。宿主仍不包含任何真实适配器实现。
+- 配置：类型化快照严格绑定、**始终提供**原始只读 `ConfigView`（缺失文件为空对象）、深冻结（拒绝数组/原子数值/可写字段等可变类型，支持递归 Pair/Triple、Java record 重建及 File/Charset/Pattern/时间等已知不可变值；record 重建后复核 accessor 未暴露新的可变拷贝且拒绝环）、JSON Pointer diff、全有或全无的全量重载、仅向变化插件私有广播；`PluginConfig.snapshot()` 返回配对 `ConfigSnapshot(value, revision)`，`ConfigChangedEvent.snapshot` 捕获发布时快照。PUT 写入与 reload 使用相同冻结校验，冻结失败聚合为 422 `CONFIG_INVALID` 不落盘、不改变 revision。配置写回使用临时文件 + 原子移动。
 - 卸载后 +5s / +30s 检查弱引用类加载器、调度器终止状态与 TCCL 指向旧加载器的平台线程；发现可归因残留时写 `PLUGIN LEAK WARNING` 并追加到 `PluginView.leakWarnings`。
 
 ## 网络端点
@@ -53,7 +53,7 @@
 
 `YUUKA_HOME` 解析顺序：`-Dyuuka.home` → `YUUKA_HOME` → 进程工作目录。默认目录为 `config/`、`plugins/`、`data/`、`logs/`；可用 `yuuka.paths.plugins` / `YUUKA_PATHS_PLUGINS` 等系统属性或环境变量覆盖，配置文件内的 `plugins.directory` 相对 `YUUKA_HOME`。
 
-`config/yuuka-bot.json` 支持 `server.address/port`、`auth.tokenEnv/token/cookieSecure`、`plugins.directory`、`console.enabled`、`logging.level`。管理令牌推荐放在 `YUUKA_AUTH_TOKEN` 环境变量中。`console.enabled=false` 会拦截登录、注销及未来全部 `/console/**` 入口；关闭控制台不影响 `/api/v1/**` 与插件路由。布尔配置/环境覆盖接受 `true/false/on/off/yes/no/1/0`（忽略大小写及首尾空白），空值或其它文本导致启动失败，不静默回落启用。
+`config/yuuka-bot.json` 支持 `server.address/port`、`auth.tokenEnv/token/cookieSecure`、`plugins.directory`、`console.enabled`、`logging.level`。管理令牌推荐放在 `YUUKA_AUTH_TOKEN` 环境变量中。`console.enabled=false` 会拦截登录、注销及未来全部 `/console/**` 入口；关闭控制台不影响 `/api/v1/**` 与插件路由。布尔配置/环境覆盖接受 `true/false/on/off/yes/no/1/0`（忽略大小写及首尾空白），空值或其它文本导致启动失败，不静默回落启用。`BotOnlineEvent`/`BotOfflineEvent` 由独立后台 drainer 异步送达，调用方需要顺序完成通知时可监听事件或等待宿主内部送达屏障；发布顺序与状态转换一致。
 
 在宿主目录执行:
 
