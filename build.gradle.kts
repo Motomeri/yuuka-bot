@@ -27,5 +27,11 @@ subprojects {
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+        // 测试临时文件与 @TempDir 必须落在当前项目 build/ 内, 不写入系统临时目录.
+        val testTmp = layout.buildDirectory.dir("tmp").get().asFile
+        systemProperty("java.io.tmpdir", testTmp.absolutePath)
+        doFirst {
+            testTmp.mkdirs()
+        }
     }
 }
