@@ -6,13 +6,17 @@ import io.github.motomeri.yuukabot.api.event.MessageEvent
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * 入站消息管线.
  *
- * 提交线程只做快速入口校验与按会话入队; 每个会话的工作虚拟线程按 FIFO 串行执行
- * 去重, 更新成员观察与同步事件分发. 因此同一会话内业务监听器绝不会并发执行, 不同会话
- * 可以并行. 无效事件被拒绝并记录告警, 不向适配器抛异常; 单个事件失败不会终止工作线程.
+ * 提交线程依次执行入口校验, 原子去重与按会话入队; 重复事件在占用等待容量前即被丢弃.
+ * 每个会话的工作虚拟线程按 FIFO 串行更新成员观察并同步分发事件, 因此同一会话内业务
+ * 监听器绝不会并发执行, 不同会话可以并行. 若管线正在关闭而无法接纳新事件, 或队列溢出
+ * 淘汰等待项, 对应该次登记的凭证会被精确回滚, 使合法重试不被误判为重复. 无效事件被拒绝
+ * 并记录告警, 不向适配器抛异常; 单个事件失败不会终止工作线程.
  *
  * @param eventBus 同步事件总线, 监听器异常由总线隔离.
  * @param botRegistry 校验来源 Bot 注册状态.
@@ -28,9 +32,17 @@ internal class MessagePipeline(
     maxQueueSize: Int = 256,
 ) : AutoCloseable {
 
-    private val dispatcher = ConversationDispatcher(maxQueueSize = maxQueueSize) { event ->
-        process(event)
-    }
+    private val ingressLock = ReentrantLock()
+    private val dispatcher = ConversationDispatcher<PipelineSubmission>(
+        maxQueueSize = maxQueueSize,
+        targetOf = { submission -> submission.event.target },
+        describe = { submission ->
+            "sourceBotId=${submission.event.sourceBotId}, messageId=${submission.event.messageId}, " +
+                "occurredAt=${submission.event.occurredAt}"
+        },
+        processor = { submission -> process(submission.event) },
+        onOverflowDiscard = { submission -> deduplicator.release(submission.claim) },
+    )
     private val rejectedCounter = AtomicLong()
     private val dispatchedCounter = AtomicLong()
 
@@ -44,10 +56,11 @@ internal class MessagePipeline(
     val overflowDropCount: Long get() = dispatcher.overflowDropCount
 
     /**
-     * 入口校验后按会话提交事件.
+     * 入口校验与原子去重后按会话提交事件.
      *
      * 未注册或离线 Bot 的事件, 目标平台与来源 Bot 命名空间不一致的事件, 以及非
-     * `common:message.received` 类型都会被拒绝并记录告警. 管线停止接收后也不抛异常.
+     * `common:message.received` 类型都会被拒绝并记录告警. 重复消息在入队前丢弃; 管线停止
+     * 接收导致提交失败时撤销本次去重登记, 不抛异常.
      *
      * @param event 适配器发布的入站消息事件.
      */
@@ -65,7 +78,16 @@ internal class MessagePipeline(
             return
         }
 
-        if (!dispatcher.submit(event.target, event)) {
+        var rejectedWhileStopping = false
+        ingressLock.withLock {
+            // 入队补偿也在该临界区内完成, 避免关闭或溢出尚未回滚时被并发重试误判为重复.
+            val claim = deduplicator.claim(event) ?: return
+            if (!dispatcher.submit(PipelineSubmission(event, claim))) {
+                deduplicator.release(claim)
+                rejectedWhileStopping = true
+            }
+        }
+        if (rejectedWhileStopping) {
             rejectedCounter.incrementAndGet()
             logger.warn(
                 "Rejected inbound message because pipeline is stopping, sourceBotId={}, target={}, messageId={}",
@@ -110,15 +132,16 @@ internal class MessagePipeline(
     }
 
     private fun process(event: MessageEvent) {
-        if (deduplicator.isDuplicate(event)) {
-            return
-        }
-
-        // 只有原子去重胜出的首发事件才能刷新成员观察.
+        // 只有成功入队且未被溢出淘汰的唯一事件才会进入工作线程并刷新成员观察.
         membership.observe(event.target, event.sourceBotId)
         eventBus.publish(event)
         dispatchedCounter.incrementAndGet()
     }
+
+    private data class PipelineSubmission(
+        val event: MessageEvent,
+        val claim: Deduplicator.Claim,
+    )
 
     private companion object {
         private val logger = LoggerFactory.getLogger(MessagePipeline::class.java)

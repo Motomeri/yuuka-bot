@@ -27,6 +27,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import tools.jackson.databind.json.JsonMapper
 import tools.jackson.databind.node.ObjectNode
@@ -50,6 +52,37 @@ class DeduplicatorTest {
         assertTrue(deduplicator.isDuplicate(event.copy(sourceBotId = BotId.parse("qq:10002"))))
         assertEquals(2, deduplicator.duplicateCount)
         assertEquals(1, deduplicator.trackedSize())
+    }
+
+    @Test
+    fun `登记凭证可撤销并允许同一消息重新登记`() {
+        val deduplicator = deduplicator()
+        val event = event(messageId = "qq:m-retry")
+
+        val firstClaim = assertNotNull(deduplicator.claim(event))
+        assertNull(deduplicator.claim(event))
+        assertTrue(deduplicator.release(firstClaim))
+        assertFalse(deduplicator.release(firstClaim))
+
+        val retryClaim = assertNotNull(deduplicator.claim(event))
+        assertNull(deduplicator.claim(event))
+        assertEquals(2, deduplicator.duplicateCount)
+        assertTrue(deduplicator.release(retryClaim))
+        assertEquals(0, deduplicator.trackedSize())
+    }
+
+    @Test
+    fun `过期替换后旧凭证不能撤销新登记`() {
+        val deduplicator = deduplicator(window = Duration.ofSeconds(30))
+        val event = event(messageId = "qq:m-replaced")
+        val oldClaim = assertNotNull(deduplicator.claim(event))
+        clock.advance(Duration.ofSeconds(30))
+        val newClaim = assertNotNull(deduplicator.claim(event))
+
+        assertFalse(deduplicator.release(oldClaim))
+        assertTrue(deduplicator.isDuplicate(event))
+        assertEquals(1, deduplicator.duplicateCount)
+        assertTrue(deduplicator.release(newClaim))
     }
 
     @Test

@@ -1,6 +1,5 @@
 package io.github.motomeri.yuukabot.core.bot
 
-import io.github.motomeri.yuukabot.api.event.MessageEvent
 import io.github.motomeri.yuukabot.api.message.MessageTarget
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -19,13 +18,20 @@ import kotlin.concurrent.withLock
  * 使用不同工作线程并行执行. 每会话等待队列有界, 满了以后丢弃最旧等待事件并告警; 正在
  * 处理的事件不受影响. 队列空闲时从索引移除, 长期运行不会因会话数量增长而保留空队列.
  *
- * @param maxQueueSize 每个会话最多等待的事件数量, 必须为正.
- * @param processor 单个事件的顺序处理逻辑; 实现应自行隔离业务异常.
+ * @param T 队列项类型.
+ * @param maxQueueSize 每个会话最多等待的队列项数量, 必须为正.
+ * @param targetOf 从队列项提取会话目标.
+ * @param describe 生成用于告警的队列项摘要, 不得包含敏感正文.
+ * @param processor 单个队列项的顺序处理逻辑; 实现应自行隔离业务异常.
+ * @param onOverflowDiscard 因容量溢出丢弃最旧等待项时的同步补偿回调.
  * @throws IllegalArgumentException 队列容量不是正数时抛出.
  */
-internal class ConversationDispatcher(
+internal class ConversationDispatcher<T : Any>(
     private val maxQueueSize: Int = 256,
-    private val processor: (MessageEvent) -> Unit,
+    private val targetOf: (T) -> MessageTarget,
+    private val describe: (T) -> String,
+    private val processor: (T) -> Unit,
+    private val onOverflowDiscard: (T) -> Unit = {},
 ) : AutoCloseable {
 
     init {
@@ -36,7 +42,7 @@ internal class ConversationDispatcher(
 
     private val accepting = AtomicBoolean(true)
     private val admissionLock = ReentrantLock()
-    private val queues = ConcurrentHashMap<MessageTarget, ConversationQueue>()
+    private val queues = ConcurrentHashMap<MessageTarget, ConversationQueue<T>>()
     private val activeWorkers = AtomicInteger()
     private val idleLock = ReentrantLock()
     private val idleCondition = idleLock.newCondition()
@@ -47,22 +53,22 @@ internal class ConversationDispatcher(
     val overflowDropCount: Long get() = overflowCounter.get()
 
     /**
-     * 提交一个事件到目标的 FIFO 队列.
+     * 提交一个队列项到目标的 FIFO 队列.
      *
      * 同一调用线程的提交顺序就是入队顺序. 若调度器已经停止接收则返回 false, 不抛出异常.
      *
-     * @param target 决定串行队列的会话目标.
-     * @param event 已通过入口校验的事件.
+     * @param item 已通过入口校验的队列项.
      * @return 已入队时为 true; 正在停止或已停止时为 false.
      */
-    fun submit(target: MessageTarget, event: MessageEvent): Boolean {
+    fun submit(item: T): Boolean {
         if (!accepting.get()) {
             return false
         }
 
-        var dropped: MessageEvent? = null
+        val target = targetOf(item)
+        var dropped: T? = null
         var startWorker = false
-        lateinit var queue: ConversationQueue
+        lateinit var queue: ConversationQueue<T>
         admissionLock.withLock {
             // close 与本临界区互斥, 保证停止后不会再增加工作线程计数.
             if (!accepting.get()) {
@@ -74,7 +80,7 @@ internal class ConversationDispatcher(
                 if (queue.events.size >= maxQueueSize) {
                     dropped = queue.events.removeFirst()
                 }
-                queue.events.addLast(event)
+                queue.events.addLast(item)
 
                 if (!queue.running) {
                     queue.running = true
@@ -82,16 +88,16 @@ internal class ConversationDispatcher(
                     startWorker = true
                 }
             }
+            dropped?.let(onOverflowDiscard)
         }
 
-        dropped?.let { droppedEvent ->
+        dropped?.let { droppedItem ->
             val count = overflowCounter.incrementAndGet()
             logger.warn(
-                "Dropped oldest queued message due to overflow, target={}, queueCapacity={}, droppedMessageId={}, droppedOccurredAt={}, overflowDropCount={}",
+                "Dropped oldest queued item due to overflow, target={}, queueCapacity={}, item={}, overflowDropCount={}",
                 target,
                 maxQueueSize,
-                droppedEvent.messageId,
-                droppedEvent.occurredAt,
+                describe(droppedItem),
                 count,
             )
         }
@@ -140,7 +146,7 @@ internal class ConversationDispatcher(
         }
     }
 
-    private fun acquireQueue(target: MessageTarget): ConversationQueue {
+    private fun acquireQueue(target: MessageTarget): ConversationQueue<T> {
         while (true) {
             val existing = queues[target]
             val queue = existing ?: queues.computeIfAbsent(target) {
@@ -155,7 +161,7 @@ internal class ConversationDispatcher(
         }
     }
 
-    private fun startWorker(queue: ConversationQueue) {
+    private fun startWorker(queue: ConversationQueue<T>) {
         val threadName = "yuuka-pipeline-vt-${queue.id}"
         try {
             Thread.ofVirtual().name(threadName).start {
@@ -175,7 +181,7 @@ internal class ConversationDispatcher(
         }
     }
 
-    private fun drain(queue: ConversationQueue) {
+    private fun drain(queue: ConversationQueue<T>) {
         try {
             while (true) {
                 val next = synchronized(queue.monitor) {
@@ -191,10 +197,9 @@ internal class ConversationDispatcher(
                     processor(next)
                 } catch (error: Throwable) {
                     logger.error(
-                        "Unhandled failure in message pipeline, target={}, sourceBotId={}, messageId={}",
-                        next.target,
-                        next.sourceBotId,
-                        next.messageId,
+                        "Unhandled failure in message pipeline worker, thread={}, item={}",
+                        Thread.currentThread().name,
+                        describe(next),
                         error,
                     )
                 }
@@ -214,12 +219,12 @@ internal class ConversationDispatcher(
         }
     }
 
-    private class ConversationQueue(
+    private class ConversationQueue<T : Any>(
         val target: MessageTarget,
         val id: Long,
     ) {
         val monitor = Any()
-        val events = ArrayDeque<MessageEvent>()
+        val events = ArrayDeque<T>()
         var running: Boolean = false
     }
 

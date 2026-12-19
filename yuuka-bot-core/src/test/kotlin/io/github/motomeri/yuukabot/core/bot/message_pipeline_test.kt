@@ -150,6 +150,74 @@ class MessagePipelineTest {
     }
 
     @Test
+    fun `重复消息在入队前丢弃且不会挤出唯一等待事件`() {
+        val firstEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ids = CopyOnWriteArrayList<String>()
+        val fixture = fixture(maxQueueSize = 2) { event ->
+            val messageId = event.messageId.toString()
+            ids += messageId
+            if (messageId == "qq:m-0") {
+                firstEntered.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+        }
+
+        try {
+            fixture.adapter.host!!.publish(event("qq:m-0"))
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+            fixture.adapter.host!!.publish(event("qq:m-1"))
+            fixture.adapter.host!!.publish(event("qq:m-2"))
+            repeat(100) {
+                fixture.adapter.host!!.publish(event("qq:m-0"))
+            }
+        } finally {
+            release.countDown()
+        }
+
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(10)))
+        assertEquals(listOf("qq:m-0", "qq:m-1", "qq:m-2"), ids.toList())
+        assertEquals(0, fixture.pipeline.overflowDropCount)
+        assertEquals(100, fixture.deduplicator.duplicateCount)
+        assertEquals(3, fixture.pipeline.dispatchedCount)
+    }
+
+    @Test
+    fun `溢出淘汰等待事件会撤销去重登记并允许后续重试`() {
+        val firstEntered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ids = CopyOnWriteArrayList<String>()
+        val fixture = fixture(maxQueueSize = 1) { event ->
+            val messageId = event.messageId.toString()
+            ids += messageId
+            if (messageId == "qq:m-0") {
+                firstEntered.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+        }
+
+        try {
+            fixture.adapter.host!!.publish(event("qq:m-0"))
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+            fixture.adapter.host!!.publish(event("qq:m-1"))
+            fixture.adapter.host!!.publish(event("qq:m-2"))
+        } finally {
+            release.countDown()
+        }
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(10)))
+        assertEquals(listOf("qq:m-0", "qq:m-2"), ids.toList())
+        assertEquals(1, fixture.pipeline.overflowDropCount)
+
+        fixture.adapter.host!!.publish(event("qq:m-1"))
+
+        assertTrue(fixture.pipeline.awaitIdle(Duration.ofSeconds(5)))
+        assertEquals(listOf("qq:m-0", "qq:m-2", "qq:m-1"), ids.toList())
+        assertEquals(1, fixture.pipeline.overflowDropCount)
+        assertEquals(0, fixture.deduplicator.duplicateCount)
+        assertEquals(3, fixture.pipeline.dispatchedCount)
+    }
+
+    @Test
     fun `入口校验拒绝未知离线 Bot 及跨平台目标`() {
         val received = CopyOnWriteArrayList<MessageEvent>()
         val fixture = fixture { received += it }
@@ -220,6 +288,8 @@ class MessagePipelineTest {
         assertEquals(listOf("qq:m-1"), received.map { it.messageId.toString() })
         assertEquals(1, fixture.pipeline.dispatchedCount)
         assertEquals(1, fixture.pipeline.rejectedCount)
+        assertEquals(1, fixture.deduplicator.trackedSize())
+        assertEquals(0, fixture.deduplicator.duplicateCount)
     }
 
     @Test
