@@ -1,6 +1,8 @@
 package io.github.motomeri.yuukabot.core.boot
 
 import io.github.motomeri.yuukabot.api.bot.BotBus
+import io.github.motomeri.yuukabot.core.bot.BotConnectionFactory
+import io.github.motomeri.yuukabot.core.bot.BotConnectionFactoryImpl
 import io.github.motomeri.yuukabot.core.bot.BotBusImpl
 import io.github.motomeri.yuukabot.core.bot.BotRegistry
 import io.github.motomeri.yuukabot.core.bot.BotRuntime
@@ -75,6 +77,15 @@ internal class BotCoreConfiguration {
     @Bean
     fun botBus(botRegistry: BotRegistry, sendRouter: SendRouter): BotBus =
         BotBusImpl(botRegistry = botRegistry, sendRouter = sendRouter)
+
+    @Bean
+    fun botConnectionFactory(
+        botRegistry: BotRegistry,
+        pipeline: MessagePipeline,
+    ): BotConnectionFactory = BotConnectionFactoryImpl(
+        botRegistry = botRegistry,
+        pipeline = pipeline,
+    )
 
     @Bean
     fun botRuntime(

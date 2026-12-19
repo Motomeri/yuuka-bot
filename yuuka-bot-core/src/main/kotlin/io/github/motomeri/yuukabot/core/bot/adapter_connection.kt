@@ -1,6 +1,5 @@
 package io.github.motomeri.yuukabot.core.bot
 
-import io.github.motomeri.yuukabot.api.adapter.AdapterHost
 import io.github.motomeri.yuukabot.api.adapter.BotAdapter
 import io.github.motomeri.yuukabot.api.bot.BotId
 import io.github.motomeri.yuukabot.api.event.MessageEvent
@@ -23,7 +22,7 @@ internal class AdapterConnection(
     override val connectionId: String,
     internal val adapter: BotAdapter,
     private val eventPublisher: (MessageEvent) -> Unit,
-) : AdapterHost, AutoCloseable {
+) : BotConnection {
 
     internal val closed = AtomicBoolean(false)
 
