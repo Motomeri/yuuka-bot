@@ -1,100 +1,92 @@
 # YuukaBot
 
-一个基于 Kotlin 与 Spring 的插件化 Bot 核心系统，插件系统将在后续阶段按架构基线实现。
+一个基于 Kotlin 2.4、Java 25、Spring Boot 4.2 与 PF4J 3.16 的插件化 Bot 运行时。当前已落地插件系统、插件间依赖与 Spring 子容器、配置快照与热重载、泄漏告警，以及除控制面板页面外的完整管理网络端点。**不包含控制面板、任何真实适配器或数据库插件。**
 
-## 当前实现
-
-当前阶段已落地架构基线中的日志与 Bot 模块，并完成面向插件/适配器接入的边界加固。构建为多模块宿主工程：
+## 模块
 
 | 模块 | 职责 |
 |------|------|
-| `yuuka-bot-api` | 命名空间标识、强类型 ID、可扩展消息模型与内置消息段、事件总线契约、Bot/适配器 SPI 与 `BotBus` |
-| `yuuka-bot-core` | 同步类型化事件总线、内置消息段解析、Bot 注册与连接生命周期、入口去重、会话成员观察、按会话串行消息管线、出站分流、`BotBus` 实现、受信连接工厂、宿主路径解析与 Spring 生命周期 |
-| `yuuka-bot-host` | `YuukaBotApplication` 入口、非 Web 空转保活、Logback 滚动日志配置、启动与关闭进程级测试 |
+| `yuuka-bot-api` | 命名空间标识、消息与事件契约、Bot/适配器 SPI、`BotBus`；插件配置与健康契约；管理 DTO |
+| `yuuka-bot-sdk` | `AbstractYuukaPlugin`、`PluginBridge`、`PluginRuntimeContext`、`PluginScheduler`、`ConfigView`、`PluginWebRoutes` 等插件开发契约；不依赖 core/host |
+| `yuuka-bot-core` | 插件元数据与依赖图、PF4J 管理器、类加载器、多 parent Spring 门面、子容器桥接、生命周期协调器、配置系统、泄漏检测与全部 Web 业务实现 |
+| `yuuka-bot-host` | Boot 启动入口、`application.yaml`、Logback 滚动日志与依赖装配 |
 
-本次范围**不包含**插件系统、网络端点、控制面板以及任何真实适配器或插件。`AdapterHost` 的宿主侧实现保留在 `core` 内部；core 级受信连接接口供未来插件管理器装配，业务插件仍只依赖 api。
+架构与契约以工作区 [架构文档](../docs/ARCHITECTURE.md) 为准。没有引入基线之外的第三方库：PF4J、Spring WebMVC、Jackson Kotlin 模块均由版本目录与 Boot BOM 管理。
 
-## 适配器接入边界
+## 插件系统
 
-`core.bot` 提供窄接口供未来的宿主插件管理器与真实适配器衔接，不把注册表、管线或适配器引用暴露给业务插件：
+- 扫描 `$YUUKA_HOME/plugins/*.jar`，直接读取 JAR 根 `plugin.json`，严格校验未知字段、ID、语义版本、宿主/依赖版本约束、重复 ID、循环依赖与必需依赖递归拒绝。
+- 支持菱形依赖、必需与可选依赖；可选依赖缺失或版本不满足时视为不可用，不阻塞加载。启动顺序为宿主补充后的拓扑序。
+- `YuukaPluginClassLoader` 拒绝 `core.*` / `host.*` / `org.springframework.boot.*`，共享契约、Kotlin、Spring、Jackson、PF4J 与 Slf4j 白名单严格父优先。
+- 每插件一个 `AnnotationConfigApplicationContext`，parent 为只读 `MultiParentApplicationContext`：直接依赖声明顺序优先于宿主，支持按类型/名称、`@Qualifier`、`ObjectProvider` 与传递依赖 Bean 可见性。
+- 生命周期全部由 `PluginLifecycleCoordinator` 单写者串行执行：启动自动加载全部合法插件；`load` 递归加载必需依赖；`unload` 逆拓扑卸载必需/可选依赖方子树；`reload` 重读 JAR、重建类加载器与子容器；不可卸载插件及其依赖方被拒绝。
+- 插件作用域服务：事件总线（全局与私有配置事件隔离）、调度器（命名虚拟线程、同键串行、周期任务）、函数式 Web 路由（统一前缀、TCCL、在途计数、公开白名单）、SPI 收集与 Codec 动态注册。
+- 配置：类型化快照严格绑定、JSON 原文只读视图、深冻结、JSON Pointer diff、全有或全无的全量重载、仅向变化插件私有广播；配置写回使用临时文件 + 原子移动。
+- 卸载后 +5s / +30s 检查弱引用类加载器、调度器终止状态与 TCCL 指向旧加载器的平台线程；发现可归因残留时写 `PLUGIN LEAK WARNING` 并追加到 `PluginView.leakWarnings`。
 
-- `AdapterOwner`：由宿主在验证插件元数据与加载结果后创建的可信插件身份，不是插件可自报的字符串参数。
-- `BotConnectionFactory.open(owner, adapter)`：绑定共享注册表与生产入站管线，创建唯一连接身份；Spring 宿主注册该工厂 Bean。
-- `BotConnection`：继承 `AdapterHost` 并增加幂等 `close()`。插件管理器持有连接句柄，适配器 `start` 只得到 `AdapterHost` 视图。
-- `BotRegistry.releasePlugin`（core 内部）：插件卸载时关闭仍然活动的连接并释放其 BotId 租约。
+## 网络端点
 
-连接关闭会原子移除该连接的全部 Bot 绑定并为原先在线 Bot 发布离线事件；同一 `adapterPluginId` 的新连接可立即接管相同 `BotId`，其它插件在租约释放前仍不能抢占。旧连接保持终止状态，不能重新注册或发布。`yuuka-bot-host` 的参考适配器测试只使用公共契约与上述稳定边界验证注册、入站、出站、关闭和接管。
+所有端点位于 `server.address:server.port`：
 
-## Bot 数据流语义
+| 方法 | 路径 | 鉴权 | 说明 |
+|------|------|------|------|
+| GET | `/api/v1/health` | 公开 | 只返回 `status`、`version`、`uptimeSeconds` |
+| GET | `/api/v1/plugins`、`/{id}` | Bearer 或会话 | 读取不可变 `PluginView` 快照 |
+| POST | `/api/v1/plugins/rescan` | Bearer 或会话 | 只发现/校验，不自动加载 |
+| POST | `/api/v1/plugins/{id}/load`、`/unload`、`/reload` | Bearer 或会话 | 插件生命周期操作 |
+| POST | `/api/v1/plugins/unload`、`/reload` | Bearer 或会话 | 全量可卸载插件批量操作 |
+| PUT | `/api/v1/config/plugins/{id}` | Bearer 或会话 | 校验并原子写入，不广播 |
+| POST | `/api/v1/config/reload` | Bearer 或会话 | 全量重载配置 |
+| POST | `/api/v1/shutdown` | Bearer 或会话 | 返回 202 后异步优雅关闭 |
+| POST | `/console/login`、`/console/logout` | 登录提交公开 | 内存会话与 CSRF Cookie，供管理 API / 插件路由使用 |
+| ANY | `/plugin-web/{pluginId}{web.basePath}/**` | 会话或 Bearer，`publicPaths` 除外 | 插件独立函数式路由 |
 
-- 入站顺序为：来源连接所有权检查 → 入口校验 → 原子去重 → 有界会话队列 → 刷新成员观察 → 同步事件分发。
-- 重复事件在占用等待队列前丢弃；关闭导致入队失败或溢出淘汰最旧等待项时，会精确撤销对应去重登记，使后续合法重试不被误判为重复。
-- 同一会话由单个虚拟工作线程按 FIFO 串行处理，不同会话并行；等待队列默认容量 256，溢出丢弃最旧等待项并告警。
-- 出站 `SendCheck.Denied` 保留适配器给出的具体 `reason`；预检抛异常时返回 `Failed(PLATFORM_ERROR, cause=异常)`。随机路由会忽略预检故障候选，存在健康候选时继续发送；不重试、不跨候选回退。
-- 监听器或队列处理器只隔离普通 `Exception`；`Error` 交给线程未捕获异常处理，`InterruptedException` 恢复中断标志并结束当前分发/工作循环。
-- `Message` 构造时复制消息段列表并包装为运行时不可修改视图，外部修改原列表不会影响已创建消息。
+- **不包含** `/console/**` 控制面板页面、Thymeleaf 模板、声明式/iframe 面板渲染，也不存在 `enable`/`disable` 独立端点。
+- Bearer 比较为 SHA-256 摘要的常量时间比较；密钥不进入日志或响应。未配置密钥且仅监听回环地址时生成临时密钥并只在标准输出打印一次；监听非回环地址且无显式密钥时拒绝启动。
+- 会话 Cookie 为 `HttpOnly`、`SameSite=Lax`，空闲 30 分钟过期；`XSRF-TOKEN` 可读 Cookie 与 `X-CSRF-Token` 请求头匹配后，会话写请求才被接受；Bearer 免 CSRF。
+- 认证失败按来源 IP 每 60 秒最多 5 次，后续请求返回 `429 AUTH_RATE_LIMITED`；错误统一使用 RFC 9457 `ProblemDetail` 与稳定 `code`。
 
-## 技术栈
+## 运行
 
-| 组件        | 版本   |
-|-------------|--------|
-| Java        | 25     |
-| Kotlin      | 2.4.21 |
-| Gradle      | 9.9.3  |
-| Spring Boot | 4.2.0  |
-| Jackson     | 3.1.8  |
-| Logback     | 由 Spring Boot 管理 |
+`YUUKA_HOME` 解析顺序：`-Dyuuka.home` → `YUUKA_HOME` → 进程工作目录。默认目录为 `config/`、`plugins/`、`data/`、`logs/`；可用 `yuuka.paths.plugins` / `YUUKA_PATHS_PLUGINS` 等系统属性或环境变量覆盖，配置文件内的 `plugins.directory` 相对 `YUUKA_HOME`。
 
-没有新增架构基线之外的外部库，也不携带数据库驱动、Web 容器或模板引擎。
+`config/yuuka-bot.json` 支持 `server.address/port`、`auth.tokenEnv/token`、`plugins.directory`、`console.enabled`、`logging.level`。管理令牌推荐放在 `YUUKA_AUTH_TOKEN` 环境变量中。
+
+在宿主目录执行:
+
+```powershell
+.\gradlew.bat :yuuka-bot-api:publishToMavenLocal :yuuka-bot-sdk:publishToMavenLocal
+.\gradlew.bat :yuuka-bot-host:bootJar
+$env:YUUKA_AUTH_TOKEN = '<管理密钥>'
+java -Dyuuka.home="D:\path\to\runtime" -jar .\yuuka-bot-host\build\libs\yuuka-bot-host-0.1.0-SNAPSHOT.jar
+```
+
+Linux 使用 `./gradlew` 与 POSIX 路径。宿主是 Servlet 应用，没有适配器或插件时仍由 Web 服务器维持运行，直到收到管理关闭请求或进程信号。
+
+## 示例插件
+
+示例位于独立仓库 [plugins/example-plugins](../plugins/example-plugins/README.md)，是 Gradle 多项目:
+
+- `example-a`（子项目 `plugin-a`）：静态 `TimestampProvider.currentTimestamp()`，`unloadable: false`。
+- `example-b` / `example-c`：各自 Bean 调用 A，分别返回 `B: <timestamp>` 与 `C: <timestamp>`。
+- `example-d`：构造注入 B/C 的 Bean，容器初始化时输出两行 `D received: ...`。
+- `example-e`：无依赖、可热重载，故意保留守护线程与其旧类加载器，验证 +5s/+30s 泄漏告警；同时演示类型化配置与公开/受保护插件路由。
+
+示例先发布宿主契约再在插件仓构建:
+
+```powershell
+cd ..\plugins\example-plugins
+.\gradlew.bat clean build --console=plain
+```
+
+产物为 `plugin-*/build/libs/plugin-*-1.0.0.jar`。它们只含自身类、目录条目与 JAR 根 `plugin.json`，没有打包任何宿主库。将目标 JAR 原样复制到运行目录 `plugins/` 即会在下次启动时自动加载。
 
 ## 构建与测试
 
-Windows:
-
 ```powershell
-.\gradlew.bat clean test
+.\gradlew.bat clean test bootJar --console=plain
 ```
 
-Linux:
+测试覆盖契约、元数据校验/拒绝、依赖图与拓扑、可选依赖、循环与重复 ID、配置深冻结/diff/全有或全无、作用域事件总线、调度器、多 parent Spring 注入、泄漏检测、完整 HTTP 认证/CSRF、配置、批量操作、重扫加载及真实插件 JAR 的端到端热重载。测试临时文件强制落在各模块 `build/tmp`，运行目录默认在 `build/test-home`。
 
-```bash
-./gradlew clean test
-```
-
-构建可执行宿主 JAR:
-
-```powershell
-.\gradlew.bat :yuuka-bot-host:bootJar
-```
-
-产物位于 `yuuka-bot-host/build/libs/`。宿主以非 Web 方式启动，没有适配器时保持空转并等待容器关闭；收到正常关闭信号时停止接收新消息，在有界时间内排空管线并停止清理任务。
-
-测试除单元/集成用例外，还包括：
-
-- 受信连接工厂的参考适配器端到端测试；
-- 独立子进程启动真实 Spring 上下文后正常 `close`，断言退出码 0、排空与停止日志落盘；
-- 临时目录中的小阈值 Logback 配置，验证按天/大小归档、保留期与总量上限清理。
-
-## 持续集成
-
-宿主仓的 `.github/workflows/ci.yml` 配置 GitHub Actions，在 `windows-latest` 与 `ubuntu-latest` 两个平台使用 Temurin JDK 25 执行 `clean test bootJar`，并上传 JUnit 测试报告与 HTML 报告。当前本地验收环境为 Windows；Linux 由同一构建配置和 CI 工作流覆盖。
-
-## 运行目录与日志
-
-`YUUKA_HOME` 按以下顺序解析，命中即止：
-
-1. JVM 系统属性 `-Dyuuka.home=...`
-2. 环境变量 `YUUKA_HOME`
-3. 进程工作目录
-
-日志默认写入 `$YUUKA_HOME/logs/yuuka-bot.log`，也可用系统属性 `-Dyuuka.paths.logs=...`（或环境变量 `YUUKA_PATHS_LOGS`）覆盖。相对路径以 `YUUKA_HOME` 为基准。目录在 Logback 初始化前创建，日志同时输出到控制台。
-
-文件默认单文件上限 20 MB，按天与大小滚动为 `yuuka-bot.yyyy-MM-dd.N.log.gz`，保留 30 天且归档总量不超过 1 GB。默认级别为 INFO，可用 `logging.level.root`（例如在 `application.yaml` 或命令行）调整。日志格式包含 `pluginId` MDC，宿主自身日志显示 `pluginId=host`；当前没有插件系统，因此没有插件作用域调用。
-
-示例（在运行目录执行）:
-
-```powershell
-java -Dyuuka.home="$PWD\runtime" -jar "yuuka-bot-host\build\libs\yuuka-bot-host-0.1.0-SNAPSHOT.jar"
-```
-
-宿主入口不读取完整的 `config/yuuka-bot.json`，也不提供配置文件管理。
+Linux 使用 `bash ./gradlew clean test bootJar --console=plain`。`.github/workflows/ci.yml` 在 `windows-latest` 与 `ubuntu-latest` 上用 Temurin JDK 25 执行同一构建与测试。
