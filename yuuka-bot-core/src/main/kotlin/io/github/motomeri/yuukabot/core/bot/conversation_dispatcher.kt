@@ -35,6 +35,7 @@ internal class ConversationDispatcher(
     }
 
     private val accepting = AtomicBoolean(true)
+    private val admissionLock = ReentrantLock()
     private val queues = ConcurrentHashMap<MessageTarget, ConversationQueue>()
     private val activeWorkers = AtomicInteger()
     private val idleLock = ReentrantLock()
@@ -61,21 +62,25 @@ internal class ConversationDispatcher(
 
         var dropped: MessageEvent? = null
         var startWorker = false
-        val queue = acquireQueue(target)
-        synchronized(queue.monitor) {
+        lateinit var queue: ConversationQueue
+        admissionLock.withLock {
+            // close 与本临界区互斥, 保证停止后不会再增加工作线程计数.
             if (!accepting.get()) {
                 return false
             }
 
-            if (queue.events.size >= maxQueueSize) {
-                dropped = queue.events.removeFirst()
-            }
-            queue.events.addLast(event)
+            queue = acquireQueue(target)
+            synchronized(queue.monitor) {
+                if (queue.events.size >= maxQueueSize) {
+                    dropped = queue.events.removeFirst()
+                }
+                queue.events.addLast(event)
 
-            if (!queue.running) {
-                queue.running = true
-                activeWorkers.incrementAndGet()
-                startWorker = true
+                if (!queue.running) {
+                    queue.running = true
+                    activeWorkers.incrementAndGet()
+                    startWorker = true
+                }
             }
         }
 
@@ -130,7 +135,9 @@ internal class ConversationDispatcher(
 
     /** 停止接收新事件; 已入队事件继续处理, 调用方可通过 [awaitIdle] 有界等待排空. */
     override fun close() {
-        accepting.set(false)
+        admissionLock.withLock {
+            accepting.set(false)
+        }
     }
 
     private fun acquireQueue(target: MessageTarget): ConversationQueue {
