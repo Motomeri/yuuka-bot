@@ -8,6 +8,7 @@ import io.github.motomeri.yuukabot.api.message.MessageSegments
 import io.github.motomeri.yuukabot.api.message.UnknownMessageSegment
 import org.slf4j.LoggerFactory
 import tools.jackson.databind.node.ObjectNode
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 宿主消息段解析服务实现.
@@ -23,8 +24,33 @@ class MessageSegmentsImpl(
     additionalCodecs: Iterable<MessageSegmentCodec<*>> = emptyList(),
 ) : MessageSegments {
 
-    private val codecsByType: Map<NamespacedIdentifier, MessageSegmentCodec<*>> =
-        buildCodecIndex(additionalCodecs)
+    private val codecsByType = ConcurrentHashMap<NamespacedIdentifier, CodecRegistration>()
+
+    init {
+        for (codec in BuiltInMessageSegmentCodecs.all) {
+            registerAdditional("host-built-in", codec)
+        }
+        for (codec in additionalCodecs) {
+            registerAdditional("host-additional", codec)
+        }
+    }
+
+    /**
+     * 动态挂载一个插件贡献的 Codec.
+     *
+     * @param ownerId 贡献者 ID, 同时用于诊断日志.
+     * @param codec 要注册的解析器.
+     * @return 关闭后仅移除本次注册的幂等句柄.
+     * @throws IllegalArgumentException 类型 ID 已被内置或其它贡献占用时抛出.
+     */
+    fun registerAdditional(ownerId: String, codec: MessageSegmentCodec<*>): AutoCloseable {
+        val registration = CodecRegistration(ownerId, codec)
+        val previous = codecsByType.putIfAbsent(codec.typeId, registration)
+        require(previous == null) { "Duplicate message segment codec for ${codec.typeId}" }
+        return AutoCloseable {
+            codecsByType.remove(codec.typeId, registration)
+        }
+    }
 
     override fun parse(
         typeId: NamespacedIdentifier,
@@ -32,7 +58,7 @@ class MessageSegmentsImpl(
     ): MessageSegment {
         // Codec 只能看到私有副本, 不能借解析过程改写调用方的事件 payload.
         val safePayload = payload.deepCopy()
-        val codec = codecsByType[typeId]
+        val codec = codecsByType[typeId]?.codec
         if (codec == null) {
             logger.warn("Message segment codec not found, typeId={}", typeId)
             return UnknownMessageSegment(typeId, safePayload)
@@ -103,22 +129,12 @@ class MessageSegmentsImpl(
         return Message(parsedSegments.toList())
     }
 
+    private class CodecRegistration(
+        val ownerId: String,
+        val codec: MessageSegmentCodec<*>,
+    )
+
     private companion object {
         private val logger = LoggerFactory.getLogger(MessageSegmentsImpl::class.java)
-
-        private fun buildCodecIndex(
-            additionalCodecs: Iterable<MessageSegmentCodec<*>>,
-        ): Map<NamespacedIdentifier, MessageSegmentCodec<*>> {
-            val index = LinkedHashMap<NamespacedIdentifier, MessageSegmentCodec<*>>()
-            val allCodecs = BuiltInMessageSegmentCodecs.all + additionalCodecs
-            for (codec in allCodecs) {
-                val previous = index.put(codec.typeId, codec)
-                require(previous == null) {
-                    "Duplicate message segment codec for ${codec.typeId}"
-                }
-            }
-
-            return index.toMap()
-        }
     }
 }

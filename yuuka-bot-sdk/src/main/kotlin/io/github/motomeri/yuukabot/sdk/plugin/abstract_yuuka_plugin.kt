@@ -61,4 +61,18 @@ abstract class AbstractYuukaPlugin(wrapper: PluginWrapper) : Plugin(wrapper) {
 
     /** 撤销贡献并关闭子容器之前调用的停止钩子, 用于释放插件自有资源. */
     protected open fun onStop() = Unit
+
+    /**
+     * 仅由宿主桥接层调用以执行受保护的启动钩子; 插件作者不得直接调用.
+     *
+     * @param context 本次实例的运行时上下文.
+     */
+    fun invokeOnStartForHost(context: PluginRuntimeContext) {
+        onStart(context)
+    }
+
+    /** 仅由宿主桥接层调用以执行受保护的停止钩子; 插件作者不得直接调用. */
+    fun invokeOnStopForHost() {
+        onStop()
+    }
 }

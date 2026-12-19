@@ -1,0 +1,221 @@
+package io.github.motomeri.yuukabot.core.plugin
+
+import io.github.motomeri.yuukabot.api.event.BotEvent
+import io.github.motomeri.yuukabot.api.event.EventBus
+import io.github.motomeri.yuukabot.api.event.EventListener
+import io.github.motomeri.yuukabot.api.event.Subscription
+import io.github.motomeri.yuukabot.core.event.EventBusImpl
+import io.github.motomeri.yuukabot.sdk.plugin.PluginScheduler
+import org.slf4j.LoggerFactory
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
+
+/**
+ * 单个插件的同步事件总线作用域.
+ *
+ * 普通订阅同时挂到宿主全局总线与插件私有总线: 全局事件只经全局路径到达一次, 配置变更等
+ * 私有事件只发布到私有总线, 因此不会泄露给其它插件. 订阅句柄由作用域跟踪, 卸载时统一关闭.
+ *
+ * @param globalBus 宿主全局事件总线.
+ * @param localBus 仅本插件可见的私有事件总线.
+ */
+internal class ScopedEventBus(
+    private val globalBus: EventBus,
+    private val localBus: EventBusImpl,
+) : EventBus {
+
+    override fun <T : BotEvent> subscribe(
+        type: Class<T>,
+        priority: Int,
+        listener: EventListener<T>,
+    ): Subscription {
+        val local = localBus.subscribe(type, priority, listener)
+        val global = globalBus.subscribe(type, priority, listener)
+        return object : Subscription {
+            override fun close() {
+                local.close()
+                global.close()
+            }
+        }
+    }
+
+    override fun publish(event: BotEvent) {
+        globalBus.publish(event)
+    }
+
+    /** 只向本插件监听器同步投递, 供配置重载使用. */
+    fun publishPrivate(event: BotEvent) {
+        localBus.publish(event)
+    }
+}
+
+/**
+ * 某插件的插件级调度器实现.
+ *
+ * 异步任务运行在命名虚拟线程上, 定时任务运行在单线程守护平台线程上. 所有执行都计入
+ * 活跃任务数并受停止准入控制, 供协调器等待在途任务与泄漏检测读取.
+ *
+ * @param pluginId 所属插件 ID, 用于线程命名与日志归属.
+ */
+internal class PluginSchedulerImpl(
+    val pluginId: String,
+) : PluginScheduler {
+
+    private val accepting = AtomicBoolean(true)
+    private val closed = AtomicBoolean(false)
+    private val activeTasks = AtomicInteger(0)
+    private val serialChains = ConcurrentHashMap<Any, CompletableFuture<Void>>()
+    private val executor = Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("$pluginId-vt-", 0).factory(),
+    )
+    private val timer = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread.ofPlatform().daemon(true).name("$pluginId-timer").unstarted(runnable)
+    }
+
+    /** 当前已开始但尚未结束的异步/定时任务数量. */
+    val activeTaskCount: Int get() = activeTasks.get()
+
+    /** 执行器是否已完全终止, 泄漏检测的诊断指标. */
+    fun isTerminated(): Boolean = executor.isTerminated && timer.isTerminated
+
+    override fun execute(task: () -> Unit) {
+        ensureAccepting()
+        try {
+            executor.execute {
+                if (!accepting.get()) return@execute
+                runTracked(task, isolate = true)
+            }
+        } catch (error: RejectedExecutionException) {
+            throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
+        }
+    }
+
+    override fun <T> submit(task: () -> T): Future<T> {
+        ensureAccepting()
+        activeTasks.incrementAndGet()
+        try {
+            return executor.submit(Callable {
+                try {
+                    task()
+                } finally {
+                    activeTasks.decrementAndGet()
+                }
+            })
+        } catch (error: RejectedExecutionException) {
+            activeTasks.decrementAndGet()
+            throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
+        }
+    }
+
+    override fun executeSerial(key: Any, task: () -> Unit) {
+        ensureAccepting()
+        val next = serialChains.compute(key) { _, previous ->
+            val gate = previous ?: CompletableFuture.completedFuture(null)
+            gate.handle { _, _ -> null }.thenRunAsync({
+                if (!accepting.get()) return@thenRunAsync
+                runTracked(task, isolate = true)
+            }, executor)
+        } ?: throw IllegalStateException("Unable to queue serial task for $pluginId")
+        next.whenComplete { _, _ -> serialChains.remove(key, next) }
+    }
+
+    override fun scheduleAtFixedRate(
+        initialDelay: Duration,
+        period: Duration,
+        task: () -> Unit,
+    ): Subscription {
+        ensureAccepting()
+        require(!period.isNegative && !period.isZero) { "period must be greater than zero" }
+        require(!initialDelay.isNegative) { "initialDelay must not be negative" }
+        val future = try {
+            timer.scheduleAtFixedRate(
+                {
+                    if (!accepting.get()) return@scheduleAtFixedRate
+                    runTracked(task, isolate = true)
+                },
+                initialDelay.toNanos(),
+                period.toNanos(),
+                TimeUnit.NANOSECONDS,
+            )
+        } catch (error: RejectedExecutionException) {
+            throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
+        }
+        val cancelled = AtomicBoolean(false)
+        return object : Subscription {
+            override fun close() {
+                if (cancelled.compareAndSet(false, true)) {
+                    future.cancel(false)
+                }
+            }
+        }
+    }
+
+    /** 停止接收新任务, 但暂不关闭执行器, 以便等待在途任务归零. */
+    fun beginQuiesce() {
+        accepting.set(false)
+    }
+
+    /** 等待活跃任务归零; 超时返回 false, 不强行终止线程. */
+    fun awaitIdle(timeout: Duration): Boolean {
+        val deadline = System.nanoTime() + timeout.toNanos()
+        while (activeTasks.get() > 0) {
+            if (System.nanoTime() >= deadline) return false
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5))
+        }
+        return true
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        accepting.set(false)
+        serialChains.values.forEach { it.cancel(false) }
+        serialChains.clear()
+        timer.shutdownNow()
+        executor.shutdownNow()
+        try {
+            executor.awaitTermination(SHUTDOWN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+            timer.awaitTermination(SHUTDOWN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun ensureAccepting() {
+        if (!accepting.get() || closed.get()) {
+            throw RejectedExecutionException("Plugin scheduler is stopped: $pluginId")
+        }
+    }
+
+    private fun runTracked(task: () -> Unit, isolate: Boolean) {
+        activeTasks.incrementAndGet()
+        try {
+            task()
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.warn("Plugin scheduled task interrupted, pluginId={}", pluginId, error)
+        } catch (error: Exception) {
+            if (isolate) {
+                logger.error("Plugin scheduled task failed, pluginId={}", pluginId, error)
+            } else {
+                throw error
+            }
+        } finally {
+            activeTasks.decrementAndGet()
+        }
+    }
+
+    private companion object {
+        private val logger = LoggerFactory.getLogger(PluginSchedulerImpl::class.java)
+        private val SHUTDOWN_TIMEOUT: Duration = Duration.ofSeconds(5)
+    }
+}

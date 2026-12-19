@@ -1,0 +1,212 @@
+package io.github.motomeri.yuukabot.core.plugin
+
+import io.github.motomeri.yuukabot.api.bot.BotBus
+import io.github.motomeri.yuukabot.api.message.MessageSegmentCodec
+import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
+import io.github.motomeri.yuukabot.sdk.plugin.AbstractYuukaPlugin
+import io.github.motomeri.yuukabot.sdk.plugin.PluginBridge
+import io.github.motomeri.yuukabot.sdk.plugin.PluginRuntimeContext
+import io.github.motomeri.yuukabot.sdk.plugin.PluginScheduler
+import io.github.motomeri.yuukabot.sdk.web.PluginWebRoutes
+import org.slf4j.LoggerFactory
+import org.springframework.context.ApplicationContext
+import org.springframework.context.annotation.AnnotationConfigApplicationContext
+import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 插件实例与隔离 Spring 子容器之间的桥接实现.
+ *
+ * 每个实例创建独立 `AnnotationConfigApplicationContext`, 其 parent 为多 parent 只读门面.
+ * 启动时先注册插件作用域对象, 再扫描 refresh 并收集 SPI；任一步失败都会关闭子容器并把
+ * 异常交回 PF4J 标记 FAILED, 不留下半初始化实例.
+ *
+ * @param hostContext 宿主根 Spring 上下文.
+ * @param botBus 宿主全局 Bot 总线.
+ * @param messageSegments 宿主消息段服务, 用于动态挂载插件 Codec.
+ * @param extensions 插件贡献注册表.
+ */
+internal class PluginSpringBridge(
+    private val hostContext: ApplicationContext,
+    private val botBus: BotBus,
+    private val messageSegments: MessageSegmentsImpl,
+    private val extensions: PluginExtensionRegistry,
+) : PluginBridge {
+
+    private data class AttachedInstance(
+        val runtime: PluginRuntimeContext,
+        var context: AnnotationConfigApplicationContext? = null,
+        var codecRegistrations: List<AutoCloseable> = emptyList(),
+    )
+
+    private val attached = IdentityHashMap<AbstractYuukaPlugin, AttachedInstance>()
+    private val metadataByPlugin = ConcurrentHashMap<String, PluginMetadata>()
+    private val activeContexts = ConcurrentHashMap<String, AnnotationConfigApplicationContext>()
+    private val healthContributions = ConcurrentHashMap<String, Map<String, io.github.motomeri.yuukabot.api.plugin.HealthContributor>>()
+    private val contextSequence = AtomicLong()
+
+    /** 协调器在 attach 前登记本次加载的元数据, 供扫描包与卸载约束使用. */
+    fun registerMetadata(metadata: PluginMetadata) {
+        metadataByPlugin[metadata.id] = metadata
+    }
+
+    /** 返回当前仍打开的插件子容器, 供依赖边构建与诊断查询. */
+    fun contextOf(pluginId: String): AnnotationConfigApplicationContext? = activeContexts[pluginId]
+
+    /** 返回某插件收集到的健康贡献快照. */
+    fun healthOf(pluginId: String): Map<String, io.github.motomeri.yuukabot.api.plugin.HealthContributor> =
+        healthContributions[pluginId].orEmpty()
+
+    @Synchronized
+    override fun attach(plugin: AbstractYuukaPlugin, runtime: PluginRuntimeContext) {
+        check(!attached.containsKey(plugin)) { "plugin instance is already attached: ${runtime.pluginId}" }
+        attached[plugin] = AttachedInstance(runtime)
+    }
+
+    override fun start(plugin: AbstractYuukaPlugin) {
+        val state = synchronized(this) { attached[plugin] }
+            ?: throw IllegalStateException("plugin has not been attached to the host bridge")
+        val runtime = state.runtime
+        val metadata = metadataByPlugin[runtime.pluginId]
+            ?: throw IllegalStateException("plugin metadata is not registered: ${runtime.pluginId}")
+        val scope = extensions.scope(runtime.pluginId)
+            ?: throw IllegalStateException("plugin scope is not open: ${runtime.pluginId}")
+        var context: AnnotationConfigApplicationContext? = null
+        withPluginMdc(runtime.pluginId) {
+            try {
+                val created = buildContext(plugin, runtime, metadata, scope)
+                context = created
+                state.context = created
+                activeContexts[runtime.pluginId] = created
+                val registrations = collectExtensions(runtime.pluginId, metadata, created, scope)
+                state.codecRegistrations = registrations
+                plugin.invokeOnStartForHost(runtime)
+                logger.info("Plugin started: id={}, version={}", runtime.pluginId, runtime.pluginVersion)
+            } catch (error: Exception) {
+                state.codecRegistrations.forEach { runCatching { it.close() } }
+                state.codecRegistrations = emptyList()
+                activeContexts.remove(runtime.pluginId)
+                healthContributions.remove(runtime.pluginId)
+                state.context = null
+                if (context != null) {
+                    runCatching { context!!.close() }
+                }
+                logger.error(
+                    "Plugin start transaction failed: id={}, reason={}",
+                    runtime.pluginId,
+                    error.message ?: error.javaClass.simpleName,
+                    error,
+                )
+                throw IllegalStateException(
+                    "Plugin start failed at bridge stage (${runtime.pluginId}): ${error.message}",
+                    error,
+                )
+            }
+        }
+    }
+
+    override fun stop(plugin: AbstractYuukaPlugin) {
+        val state = synchronized(this) { attached[plugin] } ?: return
+        val runtime = state.runtime
+        val context = state.context ?: return
+        withPluginMdc(runtime.pluginId) {
+            state.context = null
+            activeContexts.remove(runtime.pluginId)
+            healthContributions.remove(runtime.pluginId)
+            // 先撤销宿主可追踪副作用, 再执行插件自有资源清理, 最后关闭子容器.
+            extensions.revoke(runtime.pluginId)
+            state.codecRegistrations.forEach { runCatching { it.close() } }
+            state.codecRegistrations = emptyList()
+            try {
+                plugin.invokeOnStopForHost()
+            } catch (error: Exception) {
+                logger.error("Plugin onStop hook failed: id={}", runtime.pluginId, error)
+            } finally {
+                runCatching { context.close() }
+                synchronized(this) { attached.remove(plugin) }
+                logger.info("Plugin stopped: id={}", runtime.pluginId)
+            }
+        }
+    }
+
+    /** 启动失败后由协调器撤销桥接状态, 防止后续再次使用同一实例. */
+    fun discard(plugin: AbstractYuukaPlugin) {
+        synchronized(this) { attached.remove(plugin) }
+    }
+
+    private fun buildContext(
+        plugin: AbstractYuukaPlugin,
+        runtime: PluginRuntimeContext,
+        metadata: PluginMetadata,
+        scope: PluginScope,
+    ): AnnotationConfigApplicationContext {
+        val parents = mutableListOf<ApplicationContext>()
+        for (dependency in metadata.dependencies) {
+            val dependencyContext = activeContexts[dependency.id] ?: continue
+            parents += dependencyContext
+        }
+        parents += hostContext
+
+        val context = AnnotationConfigApplicationContext()
+        context.id = "yuuka-plugin-${metadata.id}-${contextSequence.incrementAndGet()}"
+        context.displayName = "Yuuka plugin context: ${metadata.id}"
+        context.classLoader = plugin.javaClass.classLoader
+        context.setParent(MultiParentApplicationContext(parents.toList()))
+
+        val factory = context.beanFactory
+        factory.registerSingleton("yuukaPluginRuntimeContext", runtime)
+        factory.registerSingleton("yuukaPluginEventBus", scope.eventBus)
+        factory.registerSingleton("yuukaPluginScheduler", scope.scheduler)
+        factory.registerSingleton("yuukaPluginWebRoutes", scope.web)
+        runtime.config?.let { factory.registerSingleton("yuukaPluginConfig", it) }
+        runtime.rawConfig?.let { factory.registerSingleton("yuukaPluginRawConfig", it) }
+        // 注入这两个宿主单例可避免同一接口被父链重复解析; 实例与宿主全局 Bean 相同.
+        factory.registerSingleton("yuukaPluginBotBus", botBus)
+
+        if (metadata.basePackages.isNotEmpty()) {
+            context.scan(*metadata.basePackages.toTypedArray())
+        }
+        context.refresh()
+        return context
+    }
+
+    private fun collectExtensions(
+        pluginId: String,
+        metadata: PluginMetadata,
+        context: AnnotationConfigApplicationContext,
+        scope: PluginScope,
+    ): List<AutoCloseable> {
+        val adapterProviders = context.getBeansOfType(
+            io.github.motomeri.yuukabot.api.adapter.AdapterProvider::class.java,
+        )
+        if (adapterProviders.isNotEmpty() && metadata.unloadable) {
+            throw IllegalStateException("adapter plugin must not be unloadable")
+        }
+        healthContributions[pluginId] = context.getBeansOfType(
+            io.github.motomeri.yuukabot.api.plugin.HealthContributor::class.java,
+        )
+        val codecs = context.getBeansOfType(MessageSegmentCodec::class.java)
+        val registrations = mutableListOf<AutoCloseable>()
+        try {
+            for ((beanName, codec) in codecs) {
+                registrations += try {
+                    messageSegments.registerAdditional(pluginId, codec)
+                } catch (error: IllegalArgumentException) {
+                    throw IllegalStateException(
+                        "duplicate segment type: ${codec.typeId} (bean $beanName)",
+                        error,
+                    )
+                }
+            }
+        } catch (error: Exception) {
+            registrations.forEach { runCatching { it.close() } }
+            throw error
+        }
+        return registrations
+    }
+
+    private companion object {
+        private val logger = LoggerFactory.getLogger(PluginSpringBridge::class.java)
+    }
+}
