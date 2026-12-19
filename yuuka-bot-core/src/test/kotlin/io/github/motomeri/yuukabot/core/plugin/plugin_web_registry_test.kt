@@ -135,6 +135,30 @@ class PluginWebRegistryTest {
         assertTrue(registry.quiesce("web-start-async", Duration.ofMillis(100)))
     }
 
+    @Test
+    fun `解包原始请求启动的异步不得提前释放名额`() {
+        val registry = PluginWebRegistry()
+        registry.open("web-unwrap-async", "/", emptyList(), javaClass.classLoader)
+        val async = AtomicReference<jakarta.servlet.AsyncContext>()
+        registry.routesFor("web-unwrap-async").register(
+            RouterFunctions.route().GET("/escape") { serverRequest ->
+                val wrapper = serverRequest.servletRequest() as jakarta.servlet.http.HttpServletRequestWrapper
+                val original = wrapper.request as jakarta.servlet.http.HttpServletRequest
+                async.set(original.startAsync())
+                ServerResponse.ok().body("escaped")
+            }.build(),
+        )
+        val request = request("/plugin-web/web-unwrap-async/escape")
+        val response = registry.compositeRouter().route(request).orElseThrow().handle(request)
+        assertEquals(500, response.statusCode().value())
+        assertTrue(async.get() != null)
+        assertFalse(
+            registry.quiesce("web-unwrap-async", Duration.ofMillis(100)),
+            "未受容器保护的异步逃逸路径不得判定空闲或释放 ticket",
+        )
+        async.get().complete()
+    }
+
     private fun request(path: String): ServerRequest {
         val servletRequest = MockHttpServletRequest("GET", path).apply {
             requestURI = path

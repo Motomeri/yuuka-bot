@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
@@ -139,6 +140,93 @@ class PluginServicesTest {
             }
         } finally {
             releaseFirst.countDown()
+            scheduler.close()
+        }
+    }
+
+    @Test
+    fun `首任务运行期间提交同键任务仍严格串行且 Error 后队列恢复`() {
+        val scheduler = PluginSchedulerImpl("serial-regression")
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondEntered = CountDownLatch(1)
+        try {
+            scheduler.executeSerial("same") {
+                firstStarted.countDown()
+                releaseFirst.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+            scheduler.executeSerial("same") { secondEntered.countDown() }
+            assertFalse(secondEntered.await(100, TimeUnit.MILLISECONDS), "首任务未结束不得并发进入同键任务")
+            releaseFirst.countDown()
+            assertTrue(secondEntered.await(2, TimeUnit.SECONDS))
+            assertTrue(scheduler.awaitIdle(Duration.ofSeconds(1)))
+
+            val afterError = CountDownLatch(1)
+            scheduler.executeSerial("error-key") { throw AssertionError("serial error") }
+            scheduler.executeSerial("error-key") { afterError.countDown() }
+            assertTrue(afterError.await(2, TimeUnit.SECONDS), "AssertionError 后已排队任务必须继续")
+            assertTrue(scheduler.awaitIdle(Duration.ofSeconds(1)))
+        } finally {
+            releaseFirst.countDown()
+            scheduler.close()
+        }
+    }
+
+    @Test
+    fun `运行中 cancel 快速中断任务且自取消不提前释放名额`() {
+        val scheduler = PluginSchedulerImpl("cancel-running")
+        val entered = CountDownLatch(1)
+        val interruptSeen = CountDownLatch(1)
+        val release = AtomicBoolean(false)
+        try {
+            val future = scheduler.submit {
+                entered.countDown()
+                while (!release.get()) {
+                    try {
+                        Thread.sleep(20)
+                    } catch (_: InterruptedException) {
+                        interruptSeen.countDown()
+                    }
+                }
+                Unit
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertFalse(future.cancel(false), "运行中 cancel(false) 不得报告成功")
+            val cancelStart = System.nanoTime()
+            assertTrue(future.cancel(true))
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart) < 500)
+            assertTrue(interruptSeen.await(2, TimeUnit.SECONDS), "运行中任务必须收到 interrupt")
+            assertEquals(1, scheduler.activeTaskCount, "任务未退出前名额仍须保留")
+            release.set(true)
+            assertTrue(scheduler.awaitIdle(Duration.ofSeconds(1)))
+            assertEquals(0, scheduler.activeTaskCount)
+
+            val selfEntered = CountDownLatch(1)
+            val startGate = CountDownLatch(1)
+            val selfRelease = AtomicBoolean(false)
+            lateinit var selfFuture: java.util.concurrent.Future<*>
+            selfFuture = scheduler.submit {
+                startGate.await(2, TimeUnit.SECONDS)
+                selfEntered.countDown()
+                selfFuture.cancel(true)
+                while (!selfRelease.get()) {
+                    try {
+                        Thread.sleep(20)
+                    } catch (_: InterruptedException) {
+                        // 自取消后任务继续运行, 证明 ticket 不可提前归零.
+                    }
+                }
+                Unit
+            }
+            startGate.countDown()
+            assertTrue(selfEntered.await(2, TimeUnit.SECONDS))
+            Thread.sleep(100)
+            assertEquals(1, scheduler.activeTaskCount, "自取消后仍在运行时名额必须为 1")
+            selfRelease.set(true)
+            assertTrue(scheduler.awaitIdle(Duration.ofSeconds(1)))
+        } finally {
+            release.set(true)
             scheduler.close()
         }
     }

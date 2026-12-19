@@ -32,6 +32,15 @@ data class JdkImmutableConfig(
     val charset: java.nio.charset.Charset = Charsets.UTF_8,
 )
 
+@JvmRecord
+data class LeafRecord(val value: String)
+
+@JvmRecord
+data class SharedRecord(val first: LeafRecord, val second: LeafRecord)
+
+@JvmRecord
+data class CyclicRecord(val items: List<Any?>)
+
 class PluginConfigManagerTest {
 
     private val mapper = JsonMapper.builder().build()
@@ -300,6 +309,20 @@ class PluginConfigManagerTest {
             manager.writeValidated(meta, dir.resolve("unused.jar"), MutableFieldConfig::class.java.classLoader, root)
         }
         assertFalse(java.nio.file.Files.exists(dir.resolve("config/mutable-config.json")))
+    }
+
+    @Test
+    fun `共享 record DAG 允许冻结而 record 与集合回边被拒绝`() {
+        val leaf = LeafRecord("x")
+        val frozen = PluginConfigManager.ConfigFreezer.freeze(SharedRecord(leaf, leaf)) as SharedRecord
+        assertEquals("x", frozen.first.value)
+        assertEquals("x", frozen.second.value)
+        val list = mutableListOf<Any?>()
+        val cyclic = CyclicRecord(list)
+        list += cyclic
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(cyclic)
+        }
     }
 
     private fun metadata(id: String, configClass: String?): PluginMetadata {
