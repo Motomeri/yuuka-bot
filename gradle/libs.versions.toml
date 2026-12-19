@@ -2,9 +2,11 @@
 kotlin = "2.4.21"
 springBoot = "4.2.0"
 jackson = "3.1.8"
+pf4j = "3.16.0"
 
 [libraries]
 jackson-databind = { module = "tools.jackson.core:jackson-databind", version.ref = "jackson" }
+jackson-module-kotlin = { module = "tools.jackson.module:jackson-module-kotlin", version.ref = "jackson" }
 logback-classic = { module = "ch.qos.logback:logback-classic" }
 kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlin" }
 kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
@@ -12,8 +14,13 @@ spring-boot-bom = { module = "org.springframework.boot:spring-boot-dependencies"
 spring-boot = { module = "org.springframework.boot:spring-boot" }
 spring-boot-starter = { module = "org.springframework.boot:spring-boot-starter" }
 spring-boot-starter-test = { module = "org.springframework.boot:spring-boot-starter-test" }
+spring-boot-starter-webmvc = { module = "org.springframework.boot:spring-boot-starter-webmvc" }
+spring-boot-starter-webmvc-test = { module = "org.springframework.boot:spring-boot-starter-webmvc-test" }
 spring-context = { module = "org.springframework:spring-context" }
+spring-webmvc = { module = "org.springframework:spring-webmvc" }
 slf4j-api = { module = "org.slf4j:slf4j-api" }
+pf4j = { module = "org.pf4j:pf4j", version.ref = "pf4j" }
+jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
 
 [plugins]
