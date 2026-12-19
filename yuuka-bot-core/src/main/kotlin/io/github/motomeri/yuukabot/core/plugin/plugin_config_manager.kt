@@ -482,28 +482,29 @@ internal class PluginConfigManager(
                 is String, is Boolean, is Char, is Enum<*> -> value
                 is Byte, is Short, is Int, is Long, is Float, is Double -> value
                 is BigInteger, is BigDecimal -> value
-                is Pair<*, *> -> Pair(
-                    freezeValue(value.first, visited),
-                    freezeValue(value.second, visited),
-                )
+                is Pair<*, *> -> withActive(value, visited) {
+                    Pair(freezeValue(value.first, visited), freezeValue(value.second, visited))
+                }
 
-                is Triple<*, *, *> -> Triple(
-                    freezeValue(value.first, visited),
-                    freezeValue(value.second, visited),
-                    freezeValue(value.third, visited),
-                )
+                is Triple<*, *, *> -> withActive(value, visited) {
+                    Triple(
+                        freezeValue(value.first, visited),
+                        freezeValue(value.second, visited),
+                        freezeValue(value.third, visited),
+                    )
+                }
 
-                is Map<*, *> -> {
+                is Map<*, *> -> withActive(value, visited) {
                     val copy = LinkedHashMap<Any?, Any?>()
                     for ((key, item) in value) copy[freezeValue(key, visited)] = freezeValue(item, visited)
                     Collections.unmodifiableMap(copy)
                 }
 
-                is Set<*> -> Collections.unmodifiableSet(
-                    LinkedHashSet(value.map { freezeValue(it, visited) }),
-                )
+                is Set<*> -> withActive(value, visited) {
+                    Collections.unmodifiableSet(LinkedHashSet(value.map { freezeValue(it, visited) }))
+                }
 
-                is Collection<*> -> {
+                is Collection<*> -> withActive(value, visited) {
                     val copy = ArrayList<Any?>()
                     for (item in value) copy += freezeValue(item, visited)
                     Collections.unmodifiableList<Any?>(copy)
@@ -522,12 +523,7 @@ internal class PluginConfigManager(
 
                 else -> {
                     if (value.javaClass.isRecord) {
-                        if (visited.put(value, value) != null) {
-                            throw ConfigBindingException(
-                                listOf(ConfigFieldError("$", "cyclic configuration record is not supported")),
-                            )
-                        }
-                        return freezeRecord(value, visited)
+                        return withActive(value, visited) { freezeRecord(value, visited) }
                     }
                     if (isImmutableJdkValue(value.javaClass)) return value
                     if (isOpaquePlatformType(value.javaClass)) {
@@ -607,6 +603,23 @@ internal class PluginConfigManager(
             val name = type.name
             return name.startsWith("java.") || name.startsWith("javax.") ||
                 name.startsWith("kotlin.") || name.startsWith("kotlinx.")
+        }
+
+        private inline fun <T> withActive(
+            value: Any,
+            visited: IdentityHashMap<Any, Any>,
+            block: () -> T,
+        ): T {
+            if (visited.put(value, value) != null) {
+                throw ConfigBindingException(
+                    listOf(ConfigFieldError("$", "cyclic configuration value is not supported")),
+                )
+            }
+            try {
+                return block()
+            } finally {
+                visited.remove(value)
+            }
         }
 
         private fun freezeRecord(value: Any, visited: IdentityHashMap<Any, Any>): Any {

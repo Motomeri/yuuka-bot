@@ -93,10 +93,16 @@ internal class PluginSpringBridge(
                 adapterSupervisor.start(runtime.pluginId, adapterProviders)
                 logger.info("Plugin started: id={}, version={}", runtime.pluginId, runtime.pluginVersion)
             } catch (error: Throwable) {
+                var rollbackFatal: VirtualMachineError? = null
                 runCatching { adapterSupervisor.stop(runtime.pluginId) }
                     .onFailure { logger.error("Adapter rollback failed: id={}", runtime.pluginId, it) }
                 if (startHookInvoked) {
-                    runCatching { plugin.invokeOnStopForHost() }
+                    try {
+                        plugin.invokeOnStopForHost()
+                    } catch (rollbackError: Throwable) {
+                        logger.error("Plugin onStop rollback failed: id={}", runtime.pluginId, rollbackError)
+                        rollbackFatal = rollbackError.findVirtualMachineError()
+                    }
                 }
                 runCatching { extensions.revoke(runtime.pluginId) }
                 state.codecRegistrations.forEach { runCatching { it.close() } }
@@ -114,7 +120,15 @@ internal class PluginSpringBridge(
                     error.message ?: error.javaClass.simpleName,
                     error,
                 )
-                error.findVirtualMachineError()?.let { throw it }
+                val primaryFatal = error.findVirtualMachineError()
+                if (primaryFatal != null) {
+                    rollbackFatal?.takeIf { it !== primaryFatal }?.let(primaryFatal::addSuppressed)
+                    throw primaryFatal
+                }
+                rollbackFatal?.let { fatal ->
+                    fatal.addSuppressed(error)
+                    throw fatal
+                }
                 throw IllegalStateException(
                     "Plugin start failed at bridge stage (${runtime.pluginId}): ${error.message}",
                     error,

@@ -132,6 +132,7 @@ internal class PluginWebRegistry {
                 HandlerFunction<ServerResponse> { nestedRequest ->
                     val previous = Thread.currentThread().contextClassLoader
                     Thread.currentThread().contextClassLoader = deployment.classLoader
+                    var asyncEscaped = false
                     try {
                         val original = nestedRequest.servletRequest()
                         val noAsync = object : HttpServletRequestWrapper(original) {
@@ -145,7 +146,16 @@ internal class PluginWebRegistry {
                             override fun servletRequest(): HttpServletRequest = noAsync
                         }
                         val response = handler.handle(guardedRequest)
-                        if (isUnsupportedAsyncResponse(response)) {
+                        if (original.isAsyncStarted) {
+                            asyncEscaped = true
+                            logger.error(
+                                "Plugin web async started despite container guard; ticket retained, pluginId={}, path={}",
+                                deployment.pluginId, path,
+                            )
+                            ServerResponse.status(500)
+                                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                                .body(mapOf("title" to "PLUGIN_ROUTE_ASYNC_UNSUPPORTED", "status" to 500))
+                        } else if (isUnsupportedAsyncResponse(response)) {
                             logger.warn(
                                 "Rejected async plugin web response, pluginId={}, path={}",
                                 deployment.pluginId,
@@ -183,7 +193,7 @@ internal class PluginWebRegistry {
                             )
                     } finally {
                         Thread.currentThread().contextClassLoader = previous
-                        release()
+                        if (!asyncEscaped) release()
                     }
                 }
             }

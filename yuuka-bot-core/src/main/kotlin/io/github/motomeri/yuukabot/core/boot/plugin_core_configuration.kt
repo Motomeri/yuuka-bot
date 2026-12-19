@@ -11,6 +11,8 @@ import io.github.motomeri.yuukabot.core.plugin.PluginLifecycleCoordinator
 import io.github.motomeri.yuukabot.core.web.HostAuthService
 import io.github.motomeri.yuukabot.core.web.HostSecuritySettings
 import io.github.motomeri.yuukabot.core.web.HostShutdownService
+import io.github.motomeri.yuukabot.core.web.PluginWebAsyncGuardFilter
+import org.springframework.boot.web.servlet.FilterRegistrationBean
 import org.springframework.context.ApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -66,6 +68,14 @@ internal class PluginCoreConfiguration {
     @Bean
     fun pluginWebRouter(coordinator: PluginLifecycleCoordinator): RouterFunction<ServerResponse> =
         coordinator.compositeRouter()
+
+    @Bean
+    fun pluginWebAsyncGuardFilterRegistration(): FilterRegistrationBean<PluginWebAsyncGuardFilter> =
+        FilterRegistrationBean(PluginWebAsyncGuardFilter()).apply {
+            urlPatterns = listOf("/plugin-web/*")
+            setAsyncSupported(false)
+            order = org.springframework.core.Ordered.HIGHEST_PRECEDENCE
+        }
 
     @Bean
     fun hostAuthService(environment: Environment): HostAuthService =

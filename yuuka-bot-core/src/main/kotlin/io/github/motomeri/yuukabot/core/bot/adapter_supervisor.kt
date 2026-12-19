@@ -53,7 +53,7 @@ internal class AdapterSupervisor(
         val failure: AtomicReference<Throwable?> = AtomicReference(null),
         var thread: Thread? = null,
     )
-    private val adapterClosures = ConcurrentHashMap<BotAdapter, CloseAttempt>()
+    private val adapterClosures = java.util.IdentityHashMap<BotAdapter, CloseAttempt>()
 
     /**
      * 创建并启动一个插件的全部适配器提供者.
@@ -200,6 +200,7 @@ internal class AdapterSupervisor(
             }
             throw timeoutError
         }
+        if (interrupted != null) Thread.currentThread().interrupt()
         failure.get()?.let { throw it }
     }
 
@@ -234,7 +235,9 @@ internal class AdapterSupervisor(
     private fun closeAdapterBounded(pluginId: String, beanName: String, adapter: BotAdapter) {
         var interrupted = Thread.interrupted()
         val fresh = CloseAttempt()
-        val attempt = adapterClosures.putIfAbsent(adapter, fresh) ?: fresh.also { created ->
+        val attempt = synchronized(adapterClosures) {
+            adapterClosures[adapter] ?: fresh.also { created ->
+                adapterClosures[adapter] = created
             val closer = Thread.ofVirtual().name("adapter-close-$pluginId-$beanName").start {
                 try {
                     adapter.close()
@@ -245,6 +248,8 @@ internal class AdapterSupervisor(
                 }
             }
             created.thread = closer
+                created
+            }
         }
         val completed = try {
             attempt.done.await(closeTimeout.toMillis(), TimeUnit.MILLISECONDS)
@@ -269,11 +274,15 @@ internal class AdapterSupervisor(
                         }
                     }
                     quarantinedCloses.decrementAndGet()
-                    adapterClosures.remove(adapter, attempt)
+                    synchronized(adapterClosures) {
+                        if (adapterClosures[adapter] === attempt) adapterClosures.remove(adapter)
+                    }
                 }
             }
         } else {
-            adapterClosures.remove(adapter, attempt)
+            synchronized(adapterClosures) {
+                if (adapterClosures[adapter] === attempt) adapterClosures.remove(adapter)
+            }
             attempt.failure.get()?.let { error ->
                 logger.warn(
                     "Adapter close failed, pluginId={}, bean={}, reason={}",

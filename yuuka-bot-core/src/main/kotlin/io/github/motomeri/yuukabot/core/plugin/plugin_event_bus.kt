@@ -147,25 +147,22 @@ internal class PluginSchedulerImpl(
 
     override fun <T> submit(task: () -> T): Future<T> {
         val release = requireTicket()
-        val lifecycleLock = Any()
+        val entered = AtomicBoolean(false)
         val future = object : FutureTask<T>(Callable {
+            entered.set(true)
             try {
                 task()
             } finally {
                 release()
             }
         }) {
-            override fun run() {
-                synchronized(lifecycleLock) {
-                    if (isCancelled) return
-                    super.run()
-                }
+            override fun done() {
+                if (!entered.get()) release()
             }
 
-            override fun cancel(mayInterruptIfRunning: Boolean): Boolean = synchronized(lifecycleLock) {
-                val cancelled = super.cancel(mayInterruptIfRunning)
-                if (cancelled) release()
-                cancelled
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+                if (entered.get() && !mayInterruptIfRunning) return false
+                return super.cancel(mayInterruptIfRunning)
             }
         }
         try {
@@ -182,29 +179,52 @@ internal class PluginSchedulerImpl(
 
     override fun executeSerial(key: Any, task: () -> Unit) {
         val release = requireTicket()
-        val lane = serialLanes.computeIfAbsent(key) { SerialLane() }
         val item = SerialItem(task, release)
-        val shouldStart = lane.enqueue(item)
+        val toStart = java.util.concurrent.atomic.AtomicReference<SerialLane?>()
+        serialLanes.compute(key) { _, existing ->
+            val lane = existing ?: SerialLane()
+            if (lane.enqueue(item)) toStart.set(lane)
+            lane
+        }
+        val start = toStart.get() ?: return
         try {
-            if (shouldStart) executor.execute { drainSerialLane(lane) }
+            executor.execute { drainSerialLane(key, start) }
         } catch (error: RejectedExecutionException) {
-            lane.abortQueued()
+            start.abortQueued()
             throw IllegalStateException("Plugin scheduler is stopped: $pluginId", error)
         } catch (error: Throwable) {
-            lane.abortQueued()
+            start.abortQueued()
             throw error
         }
     }
 
-    private fun drainSerialLane(lane: SerialLane) {
-        while (true) {
-            val item = lane.next() ?: return
-            if (synchronized(stateLock) { closed }) {
-                item.release()
-                continue
+    private fun drainSerialLane(key: Any, lane: SerialLane) {
+        var fatal: Throwable? = null
+        try {
+            while (true) {
+                val item = lane.take()
+                if (item != null) {
+                    if (synchronized(stateLock) { closed }) {
+                        item.release()
+                        continue
+                    }
+                    try {
+                        runReserved(item.task, isolate = true, release = item.release)
+                    } catch (error: Throwable) {
+                        if (fatal == null) fatal = error else fatal.addSuppressed(error)
+                    }
+                    continue
+                }
+                if (!lane.finishIfEmpty()) continue
+                serialLanes.compute(key) { _, existing -> if (existing === lane && lane.isIdle()) null else existing }
+                break
             }
-            runReserved(item.task, isolate = true, release = item.release)
+        } finally {
+            if (lane.markIdleForFailure()) {
+                serialLanes.compute(key) { _, existing -> if (existing === lane && lane.isIdle()) null else existing }
+            }
         }
+        fatal?.let { throw it }
     }
 
     private class SerialItem(val task: () -> Unit, val release: () -> Unit)
@@ -222,11 +242,18 @@ internal class PluginSchedulerImpl(
             }
         }
 
-        fun next(): SerialItem? = synchronized(lock) {
-            val item = queue.removeFirstOrNull()
-            if (item == null) scheduled = false
-            item
+        fun take(): SerialItem? = synchronized(lock) { queue.removeFirstOrNull() }
+
+        fun finishIfEmpty(): Boolean = synchronized(lock) {
+            if (queue.isEmpty()) {
+                scheduled = false
+                true
+            } else false
         }
+
+        fun markIdleForFailure(): Boolean = synchronized(lock) { false }
+
+        fun isIdle(): Boolean = synchronized(lock) { !scheduled && queue.isEmpty() }
 
         fun abortQueued() {
             val remaining = synchronized(lock) { queue.toList().also { queue.clear() } }

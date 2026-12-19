@@ -853,12 +853,22 @@ internal class PluginLifecycleCoordinator(
         running.set(false)
         draining.set(true)
         lock.withLock {
+            var fatalError: VirtualMachineError? = null
             try {
                 val report = ReportBuilder("shutdown", catalog.records.keys.toList())
                 for (id in catalog.order.reversed()) {
                     val record = catalog.record(id) ?: continue
                     if (record.runtimeLoaded) {
-                        stopAndUnload(record, report, scheduleLeakCheck = false)
+                        try {
+                            stopAndUnload(record, report, scheduleLeakCheck = false)
+                        } catch (error: Throwable) {
+                            val fatal = error.findVirtualMachineError()
+                            if (fatal != null) {
+                                if (fatalError == null) fatalError = fatal else fatalError.addSuppressed(fatal)
+                            } else {
+                                logger.error("Plugin shutdown failed, continuing other plugins: id={}", id, error)
+                            }
+                        }
                     }
                 }
                 publishViews()
@@ -870,6 +880,7 @@ internal class PluginLifecycleCoordinator(
                 leakDetector.close()
                 extensions.close()
             }
+            fatalError?.let { throw it }
         }
     }
 

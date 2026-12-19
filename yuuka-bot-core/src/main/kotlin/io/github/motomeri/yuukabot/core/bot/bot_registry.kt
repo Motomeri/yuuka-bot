@@ -47,7 +47,8 @@ internal class BotRegistry(
     private val eventBus: EventBus,
     private val clock: Clock = Clock.systemUTC(),
     private val eventErrorHandler: (Throwable) -> Unit = { throw it },
-) {
+    private val closeTimeout: java.time.Duration = java.time.Duration.ofSeconds(5),
+) : AutoCloseable {
 
     private val lock = Any()
     private val bindings = LinkedHashMap<BotId, BotBinding>()
@@ -55,6 +56,8 @@ internal class BotRegistry(
     private val activeConnections = LinkedHashSet<AdapterConnection>()
     private val pendingEvents = ArrayDeque<BotEvent>()
     private val drainScheduled = AtomicBoolean(false)
+    @Volatile private var drainActive = false
+    @Volatile private var deliveryFailure: Throwable? = null
     private val eventExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread.ofPlatform().daemon(true).name("yuuka-bot-event-drainer").unstarted(runnable)
     }
@@ -131,6 +134,7 @@ internal class BotRegistry(
                 pendingEvents.addLast(
                     BotOnlineEvent(botId = botId, occurredAt = result.info.connectedAt),
                 )
+                scheduleDrain()
             }
             result
         }
@@ -168,7 +172,6 @@ internal class BotRegistry(
                 }
             }
         }
-        if (outcome is RegistrationOutcome.Accepted) scheduleDrain()
     }
 
     /**
@@ -181,6 +184,7 @@ internal class BotRegistry(
         val result = synchronized(lock) {
             val outcome = unregisterLocked(connection, botId)
             outcome.offlineEvent?.let(pendingEvents::addLast)
+            if (outcome.offlineEvent != null) scheduleDrain()
             outcome
         }
 
@@ -202,7 +206,6 @@ internal class BotRegistry(
                 event.occurredAt,
             )
         }
-        if (result.offlineEvent != null) scheduleDrain()
     }
 
     /**
@@ -236,6 +239,7 @@ internal class BotRegistry(
                 iterator.remove()
             }
             pendingEvents.addAll(offlineEvents)
+            if (offlineEvents.isNotEmpty()) scheduleDrain()
         }
 
         offlineEvents.forEach { event ->
@@ -248,7 +252,6 @@ internal class BotRegistry(
                 event.occurredAt,
             )
         }
-        if (offlineEvents.isNotEmpty()) scheduleDrain()
     }
 
     /**
@@ -259,33 +262,64 @@ internal class BotRegistry(
     private fun scheduleDrain() {
         if (!drainScheduled.compareAndSet(false, true)) return
         try {
+            synchronized(lock) { drainActive = true }
             eventExecutor.execute {
                 drainScheduled.set(false)
-                while (true) {
-                    val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
-                    try {
-                        eventBus.publish(event)
-                    } catch (error: Exception) {
-                        if (error is InterruptedException) Thread.currentThread().interrupt()
-                        logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
-                    } catch (error: Throwable) {
-                        eventErrorHandler(error)
+                try {
+                    while (true) {
+                        val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
+                        try {
+                            eventBus.publish(event)
+                        } catch (error: Exception) {
+                            if (error is InterruptedException) Thread.currentThread().interrupt()
+                            logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
+                        } catch (error: Throwable) {
+                            try {
+                                eventErrorHandler(error)
+                            } catch (propagated: Throwable) {
+                                deliveryFailure = error
+                                throw propagated
+                            }
+                        }
                     }
+                } finally {
+                    val reschedule = synchronized(lock) {
+                        drainActive = false
+                        deliveryFailure != null && pendingEvents.isNotEmpty()
+                    }
+                    if (reschedule) scheduleDrain()
                 }
             }
         } catch (error: Throwable) {
             drainScheduled.set(false)
+            drainActive = false
             throw error
         }
     }
 
     /** 测试/停机辅助: 等待此前入队的事件发布任务结束, 不等待未入队的后续事件. */
     internal fun awaitEventDelivery(timeout: java.time.Duration): Boolean {
-        return try {
-            eventExecutor.submit {}.get(timeout.toMillis(), TimeUnit.MILLISECONDS)
-            true
-        } catch (_: java.util.concurrent.TimeoutException) {
-            false
+        val deadline = System.nanoTime() + timeout.toNanos()
+        while (System.nanoTime() < deadline) {
+            if (deliveryFailure != null) return false
+            val idle = synchronized(lock) { pendingEvents.isEmpty() && !drainActive }
+            if (idle) return deliveryFailure == null
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2))
+        }
+        return false
+    }
+
+    /** Spring destroy: 有界等待已入队事件, 超时/失败记录告警后关闭 daemon executor. */
+    override fun close() {
+        val drained = awaitEventDelivery(closeTimeout)
+        if (!drained) {
+            logger.warn("Bot event drainer did not drain within {} before shutdown", closeTimeout)
+        }
+        eventExecutor.shutdownNow()
+        try {
+            eventExecutor.awaitTermination(1, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
