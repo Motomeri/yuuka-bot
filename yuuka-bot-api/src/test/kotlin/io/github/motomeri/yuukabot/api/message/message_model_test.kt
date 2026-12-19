@@ -131,6 +131,26 @@ class MessageModelTest {
     }
 
     @Test
+    fun `消息构造保存原列表的不可变快照`() {
+        val source = mutableListOf<MessageSegment>(TextSegment("original"))
+
+        val message = Message(source)
+        source += TextSegment("appended later")
+
+        assertEquals(listOf<MessageSegment>(TextSegment("original")), message.segments)
+        assertEquals("original", message.toPlainText())
+        assertFailsWith<UnsupportedOperationException> {
+            @Suppress("UNCHECKED_CAST")
+            (message.segments as MutableList<MessageSegment>).add(TextSegment("mutated"))
+        }
+        assertEquals(Message(listOf(TextSegment("original"))), message.copy())
+        assertEquals(
+            "Message(segments=[${TextSegment("original")}])",
+            message.toString(),
+        )
+    }
+
+    @Test
     fun `消息 JSON 使用段信封且与消息对象隔离`() {
         val message = Message.of(
             TextSegment("hi"),

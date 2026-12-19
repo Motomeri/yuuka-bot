@@ -5,23 +5,46 @@ import io.github.motomeri.yuukabot.api.bot.GroupId
 import io.github.motomeri.yuukabot.api.bot.UserId
 import io.github.motomeri.yuukabot.api.data.NamespacedIdentifier
 import tools.jackson.databind.node.ObjectNode
+import java.util.Collections
 
 /**
  * 由至少一个消息段组成的平台无关消息.
  *
- * 消息对象不绑定平台, 发送时由适配器转换为自己支持的格式. 调用方应传入只读列表,
- * 避免在消息进入管线后从外部修改列表内容.
+ * 消息对象不绑定平台, 发送时由适配器转换为自己支持的格式. 构造时会对消息段列表做
+ * 独立拷贝并包装为运行时不可修改列表, 调用方之后修改原列表不会改变已经创建的消息.
  *
  * @property segments 按发送顺序排列的非空消息段列表.
  * @throws IllegalArgumentException 消息段列表为空时抛出.
  */
-data class Message(val segments: List<MessageSegment>) {
+class Message(segments: List<MessageSegment>) {
+
+    /** 按发送顺序保存的不可变消息段快照. */
+    val segments: List<MessageSegment> =
+        Collections.unmodifiableList(ArrayList(segments))
 
     init {
-        require(segments.isNotEmpty()) {
+        require(this.segments.isNotEmpty()) {
             "Message requires at least one segment"
         }
     }
+
+    /** 返回消息段列表, 支持与数据类一致的解构写法. */
+    operator fun component1(): List<MessageSegment> = segments
+
+    /**
+     * 复制消息并可选替换消息段列表.
+     *
+     * @param segments 新消息的消息段列表, 缺省沿用当前快照.
+     * @return 使用新快照构造的消息.
+     */
+    fun copy(segments: List<MessageSegment> = this.segments): Message = Message(segments)
+
+    override fun equals(other: Any?): Boolean =
+        this === other || other is Message && segments == other.segments
+
+    override fun hashCode(): Int = segments.hashCode()
+
+    override fun toString(): String = "Message(segments=$segments)"
 
     /**
      * 逐段拼接纯文本.
