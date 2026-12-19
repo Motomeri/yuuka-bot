@@ -15,3 +15,13 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
+
+tasks.test {
+    systemProperty(
+        "yuuka.home",
+        layout.buildDirectory.dir("test-home").get().asFile.absolutePath,
+    )
+    doFirst {
+        delete(layout.buildDirectory.dir("test-home"))
+    }
+}

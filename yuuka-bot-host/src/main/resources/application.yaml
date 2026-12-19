@@ -1,3 +1,10 @@
 spring:
   application:
     name: yuuka-bot
+  main:
+    web-application-type: none
+    banner-mode: "off"
+
+logging:
+  level:
+    root: INFO
