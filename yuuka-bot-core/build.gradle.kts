@@ -7,6 +7,7 @@ dependencies {
     implementation(platform(libs.spring.boot.bom))
 
     api(project(":yuuka-bot-api"))
+    implementation(libs.spring.boot)
     implementation(libs.spring.context)
     implementation(libs.slf4j.api)
 
