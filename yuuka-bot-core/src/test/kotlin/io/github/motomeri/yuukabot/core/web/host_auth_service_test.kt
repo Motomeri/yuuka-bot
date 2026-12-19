@@ -29,7 +29,7 @@ class HostAuthServiceTest {
     }
 
     @Test
-    fun `会话滑动续期、三十天空闲过期并支持注销`() {
+    fun `会话滑动续期、三十分钟空闲过期并支持注销`() {
         val clock = MutableClock(Instant.parse("2026-12-19T00:00:00Z"))
         val service = HostAuthService(environment("secret-value"), clock)
         val session = service.createSession()
