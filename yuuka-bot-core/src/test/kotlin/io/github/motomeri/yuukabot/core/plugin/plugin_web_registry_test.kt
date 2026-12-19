@@ -1,0 +1,88 @@
+package io.github.motomeri.yuukabot.core.plugin
+
+import org.junit.jupiter.api.Test
+import org.springframework.mock.web.MockHttpServletRequest
+import org.springframework.web.servlet.function.RouterFunction
+import org.springframework.web.servlet.function.RouterFunctions
+import org.springframework.web.servlet.function.ServerRequest
+import org.springframework.web.servlet.function.ServerResponse
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class PluginWebRegistryTest {
+
+    @Test
+    fun `路由匹配即占用在途名额且 quiesce 等待 handler 完成`() {
+        val registry = PluginWebRegistry()
+        registry.open("web-unit", "/", emptyList(), javaClass.classLoader)
+        val entered = CountDownLatch(1)
+        val releaseHandler = CountDownLatch(1)
+        val handlerDone = CountDownLatch(1)
+        val routes = RouterFunctions.route()
+            .GET("/work") {
+                entered.countDown()
+                releaseHandler.await(2, TimeUnit.SECONDS)
+                handlerDone.countDown()
+                ServerResponse.ok().body("done")
+            }
+            .build()
+        registry.routesFor("web-unit").register(routes)
+        val request = request("/plugin-web/web-unit/work")
+        val handler = registry.compositeRouter().route(request).orElseThrow()
+
+        val quiesceReturned = CountDownLatch(1)
+        val quiesced = AtomicBoolean(false)
+        val quiesceThread = Thread.ofPlatform().name("web-quiesce").start {
+            quiesced.set(registry.quiesce("web-unit", Duration.ofMillis(1_200)))
+            quiesceReturned.countDown()
+        }
+        assertFalse(
+            quiesceReturned.await(100, TimeUnit.MILLISECONDS),
+            "路由已匹配但 handler 尚未调用时也属于在途",
+        )
+        val handlerThread = Thread.ofPlatform().start { handler.handle(request) }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        assertFalse(quiesceReturned.await(100, TimeUnit.MILLISECONDS))
+        releaseHandler.countDown()
+        assertTrue(handlerDone.await(2, TimeUnit.SECONDS))
+        handlerThread.join(1_000)
+        assertTrue(quiesceReturned.await(2, TimeUnit.SECONDS))
+        quiesceThread.join(1_000)
+        assertTrue(quiesced.get())
+        assertTrue(
+            registry.compositeRouter().route(request("/plugin-web/web-unit/work")).isEmpty,
+            "quiesce 后不得再受理新请求",
+        )
+    }
+
+    @Test
+    fun `异步函数式响应被显式拒绝并释放在先名额`() {
+        val registry = PluginWebRegistry()
+        registry.open("web-async", "/", emptyList(), javaClass.classLoader)
+        registry.routesFor("web-async").register(
+            RouterFunctions.route()
+                .GET("/async") { ServerResponse.async("late") }
+                .build(),
+        )
+        val request = request("/plugin-web/web-async/async")
+        val handler = registry.compositeRouter().route(request).orElseThrow()
+
+        val response = handler.handle(request)
+
+        assertEquals(500, response.statusCode().value())
+        assertTrue(registry.quiesce("web-async", Duration.ofMillis(100)))
+    }
+
+    private fun request(path: String): ServerRequest {
+        val servletRequest = MockHttpServletRequest("GET", path).apply {
+            requestURI = path
+            servletPath = path
+        }
+        return ServerRequest.create(servletRequest, emptyList())
+    }
+}

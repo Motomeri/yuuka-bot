@@ -20,6 +20,7 @@ dependencies {
     testImplementation(libs.spring.webmvc)
     testImplementation(libs.jakarta.servlet.api)
     testImplementation(libs.spring.boot.starter.webmvc)
+    testImplementation(libs.spring.boot.starter.test)
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.logback.classic)
     testRuntimeOnly(libs.junit.platform.launcher)

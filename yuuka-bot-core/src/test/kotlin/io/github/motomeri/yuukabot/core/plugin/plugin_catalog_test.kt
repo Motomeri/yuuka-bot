@@ -196,6 +196,25 @@ class PluginCatalogTest {
         assertNull(catalog.record("gone"))
     }
 
+    @Test
+    fun `运行中插件目录出现同 ID 新 JAR 时重扫显式报错且不改运行事实`(@TempDir dir: Path) {
+        val plugins = dir.resolve("plugins")
+        writeJar(plugins, "aa.jar", metadata("aa"))
+        val catalog = PluginCatalog(plugins)
+        catalog.scan()
+        catalog.record("aa")!!.apply {
+            runtimeLoaded = true
+            state = PluginState.STARTED
+        }
+        writeJar(plugins, "aa-copy.jar", metadata("aa"))
+
+        val report = catalog.scan()
+
+        assertEquals(PluginState.STARTED, catalog.record("aa")!!.state)
+        assertTrue(report.errors["aa"]!!.contains("duplicate plugin id"))
+        assertTrue(report.pendingReload.isNotEmpty())
+    }
+
     private fun metadata(
         id: String,
         version: String = "1.0.0",

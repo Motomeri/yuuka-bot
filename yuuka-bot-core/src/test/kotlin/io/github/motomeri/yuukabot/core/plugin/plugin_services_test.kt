@@ -2,6 +2,7 @@ package io.github.motomeri.yuukabot.core.plugin
 
 import io.github.motomeri.yuukabot.api.event.HostReadyEvent
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
+import io.github.motomeri.yuukabot.sdk.web.PluginWebRoutes
 import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.util.Collections
@@ -9,6 +10,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -39,6 +41,70 @@ class PluginServicesTest {
         assertEquals(2, scopedCount.get())
         assertEquals(2, externalCount.get())
         externalSubscription.close()
+    }
+
+    @Test
+    fun `作用域关闭自动注销全局事件订阅且关闭后的新订阅立即失效`() {
+        val global = EventBusImpl()
+        val registry = PluginExtensionRegistry(global, PluginWebRegistry())
+        val scope = registry.open("sub-unit", "/", emptyList(), javaClass.classLoader)
+        val before = AtomicInteger()
+        scope.eventBus.subscribe(HostReadyEvent::class.java) { before.incrementAndGet() }
+
+        global.publish(HostReadyEvent())
+        assertEquals(1, before.get())
+        registry.revoke("sub-unit")
+        global.publish(HostReadyEvent())
+        assertEquals(1, before.get(), "卸载后旧监听器不得再收到全局事件")
+
+        val afterClose = AtomicInteger()
+        val late = scope.eventBus.subscribe(HostReadyEvent::class.java) { afterClose.incrementAndGet() }
+        global.publish(HostReadyEvent())
+        assertEquals(0, afterClose.get(), "作用域关闭后登记的新订阅必须立即关闭")
+        late.close()
+    }
+
+    @Test
+    fun `同键队列在准入时占名且 quiesce 等待所有已受理任务完成`() {
+        val scheduler = PluginSchedulerImpl("serial-quiesce")
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val completed = AtomicInteger()
+        val allCompleted = CountDownLatch(3)
+        try {
+            repeat(3) { index ->
+                scheduler.executeSerial("same-key") {
+                    if (index == 0) {
+                        firstStarted.countDown()
+                        releaseFirst.await(2, TimeUnit.SECONDS)
+                    }
+                    completed.incrementAndGet()
+                    allCompleted.countDown()
+                }
+            }
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+            assertEquals(3, scheduler.activeTaskCount, "排队中的已受理任务也必须计入在途")
+            scheduler.beginQuiesce()
+            val returned = CountDownLatch(1)
+            val idleResult = AtomicBoolean(false)
+            val waiter = Thread.ofPlatform().name("quiesce-waiter").start {
+                idleResult.set(scheduler.awaitIdle(Duration.ofMillis(200)))
+                returned.countDown()
+            }
+            assertTrue(!returned.await(100, TimeUnit.MILLISECONDS), "首个任务未完成前不得判定空闲")
+            releaseFirst.countDown()
+            assertTrue(allCompleted.await(2, TimeUnit.SECONDS), "已受理的排队任务应全部执行")
+            assertTrue(returned.await(2, TimeUnit.SECONDS))
+            waiter.join(1_000)
+            assertTrue(idleResult.get())
+            assertEquals(3, completed.get())
+            assertFailsWith<RejectedExecutionException> {
+                scheduler.executeSerial("same-key") { }
+            }
+        } finally {
+            releaseFirst.countDown()
+            scheduler.close()
+        }
     }
 
     @Test

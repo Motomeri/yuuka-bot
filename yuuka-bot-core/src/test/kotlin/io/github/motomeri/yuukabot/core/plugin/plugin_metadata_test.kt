@@ -73,6 +73,11 @@ class PluginMetadataTest {
         assertRejected(modifiedJson { put("version", "1.0") })
         assertRejected(modifiedJson { put("entrypoint", "not a class") })
         assertRejected(modifiedJson { put("requires", ">>invalid") })
+        assertRejected(modifiedJson { put("version", "1.0.0-01") })
+        assertEquals(
+            "1.0.0-rc.1+build.7",
+            PluginMetadataParser.parse(mapper.readTree(modifiedJson { put("version", "1.0.0-rc.1+build.7") })).version,
+        )
     }
 
     @Test

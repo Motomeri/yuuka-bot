@@ -35,6 +35,14 @@ class HostAuthServiceTest {
         val session = service.createSession()
 
         assertEquals(session.id, service.validateSession(session.id)?.id)
+        clock.advance(Duration.ofMinutes(4))
+        assertFalse(service.validateSessionForRequest(session.id)!!.refreshCookies)
+        clock.advance(Duration.ofMinutes(1))
+        assertTrue(
+            service.validateSessionForRequest(session.id)!!.refreshCookies,
+            "活跃访问达到刷新阈值时应重发 Cookie",
+        )
+        assertFalse(service.validateSessionForRequest(session.id)!!.refreshCookies)
         clock.advance(Duration.ofMinutes(20))
         assertNotNull(service.validateSession(session.id), "20 分钟内访问应滑动续期")
         clock.advance(Duration.ofMinutes(20))
@@ -56,6 +64,23 @@ class HostAuthServiceTest {
         assertFalse(service.csrfMatches(session.csrfToken, null))
         assertFalse(service.csrfMatches(session.csrfToken, ""))
         assertFalse(service.csrfMatches(session.csrfToken, session.csrfToken.dropLast(1)))
+    }
+
+    @Test
+    fun `Cookie 工厂为非 HttpOnly CSRF 与安全传输设置一致属性`() {
+        val secure = HostAuthCookieSupport.activeCookies("session-id", "csrf-value", secure = true)
+        val plain = HostAuthCookieSupport.activeCookies("session-id", "csrf-value", secure = false)
+
+        assertTrue(secure.all { it.contains("Secure") })
+        assertTrue(secure.all { it.contains("SameSite=Lax") && it.contains("Path=/") })
+        assertTrue(secure.first { it.startsWith("YUUKA_SESSION=") }.contains("HttpOnly"))
+        assertFalse(secure.first { it.startsWith("XSRF-TOKEN=") }.contains("HttpOnly"))
+        assertTrue(plain.none { it.contains("Secure") })
+        assertTrue(
+            HostAuthCookieSupport.expiredCookies(true).all {
+                it.contains("Secure") && it.contains("Max-Age=0")
+            },
+        )
     }
 
     @Test

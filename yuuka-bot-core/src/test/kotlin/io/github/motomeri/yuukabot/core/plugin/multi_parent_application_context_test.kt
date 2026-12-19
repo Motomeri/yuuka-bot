@@ -11,12 +11,16 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** 测试用两个不同插件中的同名 Bean 类型. */
 data class BTimestamp(val value: String)
 
 data class CTimestamp(val value: String)
+
+/** 多父门面中不存在的类型, 用于验证 ObjectProvider 空值语义. */
+class AbsentTimestamp
 
 /** 子容器字段注入与 ObjectProvider 验证对象. */
 class AutowiredConsumer {
@@ -91,6 +95,21 @@ class MultiParentApplicationContextTest {
             val event = ContextRefreshedEvent(contexts.host)
             contexts.facade.publishEvent(event)
             assertTrue(observed.any { it === event })
+        } finally {
+            contexts.all.forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun `无候选时 getIfUnique 返回 null 且布尔 provider 重载仍使用多父门面`() {
+        val contexts = buildGraph()
+        try {
+            assertNull(contexts.facade.getBeanProvider(AbsentTimestamp::class.java).getIfUnique())
+            assertNull(contexts.facade.getBeanProvider(AbsentTimestamp::class.java, true).getIfUnique())
+            assertEquals(
+                BTimestamp("from-b"),
+                contexts.facade.getBeanProvider(BTimestamp::class.java, false).getObject(),
+            )
         } finally {
             contexts.all.forEach { it.close() }
         }

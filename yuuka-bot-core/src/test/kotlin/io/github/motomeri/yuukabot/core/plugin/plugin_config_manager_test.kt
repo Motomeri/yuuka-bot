@@ -1,11 +1,14 @@
 package io.github.motomeri.yuukabot.core.plugin
 
+import io.github.motomeri.yuukabot.api.config.ConfigChangedEvent
+import io.github.motomeri.yuukabot.core.event.EventBusImpl
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tools.jackson.databind.json.JsonMapper
 import tools.jackson.databind.node.ObjectNode
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -182,6 +185,82 @@ class PluginConfigManagerTest {
         assertEquals("hello", prepared.rawView!!.get("/message"))
         assertEquals(3L, prepared.rawView!!.get("/nested/value"))
         assertEquals(listOf(true, null), prepared.rawView!!.get("/list"))
+    }
+
+    @Test
+    fun `原始配置空启动后首次写入经重载生效并只广播一次`(@TempDir dir: Path) {
+        val manager = PluginConfigManager(dir.resolve("config"))
+        val registry = PluginExtensionRegistry(EventBusImpl(), PluginWebRegistry())
+        val scope = registry.open("raw-live", "/", emptyList(), javaClass.classLoader)
+        manager.installScopeResolver { scope }
+        try {
+            val metadata = metadata("raw-live", null)
+            val prepared = manager.prepare(metadata, javaClass.classLoader)
+            assertNull(prepared.typed)
+            assertTrue(prepared.rawView.asMap().isEmpty(), "无配置文件时也应提供空只读视图")
+            val events = mutableListOf<ConfigChangedEvent>()
+            scope.eventBus.subscribe(ConfigChangedEvent::class.java) { events += it }
+
+            val root = manager.parseConfigText("""{"message":"live"}""")
+            manager.writeValidated(metadata, dir.resolve("unused.jar"), null, root)
+            assertTrue(prepared.rawView.asMap().isEmpty(), "PUT 不自动生效")
+
+            val report = manager.reloadAll()
+
+            assertEquals(listOf("raw-live"), report.changedPlugins)
+            assertEquals("live", prepared.rawView.get("/message"))
+            assertEquals(1, events.size)
+            assertEquals("live", (events.single().config.current() as Map<*, *>)["message"])
+            manager.reloadAll()
+            assertEquals(1, events.size, "无变化重载不得重复广播")
+        } finally {
+            registry.close()
+        }
+    }
+
+    @Test
+    fun `配置深冻结拒绝可变数组与原子数值并递归冻结 Pair`() {
+        val frozen = PluginConfigManager.ConfigFreezer.freeze(
+            Pair(listOf("a"), mutableListOf("b")),
+        ) as Pair<*, *>
+        @Suppress("UNCHECKED_CAST")
+        assertFailsWith<UnsupportedOperationException> {
+            (frozen.first as MutableList<Any?>).add("x")
+        }
+        @Suppress("UNCHECKED_CAST")
+        assertFailsWith<UnsupportedOperationException> {
+            (frozen.second as MutableList<Any?>).add("x")
+        }
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(intArrayOf(1, 2))
+        }
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(Array(1) { mutableListOf("x") })
+        }
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(AtomicInteger(1))
+        }
+        assertFailsWith<ConfigBindingException> {
+            PluginConfigManager.ConfigFreezer.freeze(java.util.Date())
+        }
+    }
+
+    @Test
+    fun `配置值与 revision 从同一不可变快照一次发布`() {
+        val holder = MutablePluginConfig<String>("snapshot", 0)
+        holder.initialize("v0", 0)
+        val writer = Thread.ofPlatform().name("config-writer").start {
+            for (index in 1..20_000) holder.replace("v$index", index.toLong())
+        }
+        repeat(20_000) {
+            val value = holder.current()
+            val revision = holder.revision
+            val valueRevision = value.removePrefix("v").toLong()
+            assertTrue(revision >= valueRevision, "不得出现新 value 配旧 revision: $value/$revision")
+        }
+        writer.join(5_000)
+        assertEquals("v20000", holder.current())
+        assertEquals(20_000, holder.revision)
     }
 
     private fun metadata(id: String, configClass: String?): PluginMetadata {
