@@ -1,8 +1,7 @@
 package io.github.motomeri.yuukabot.core.plugin
 
-import org.pf4j.BasePluginLoader
+import org.pf4j.JarPluginLoader
 import org.pf4j.PluginClassLoader
-import org.pf4j.PluginClasspath
 import org.pf4j.PluginDescriptor
 import org.pf4j.PluginManager
 import java.nio.file.Path
@@ -25,11 +24,7 @@ internal class YuukaPluginClassLoader(
     parent: ClassLoader,
 ) : PluginClassLoader(pluginManager, pluginDescriptor, parent) {
 
-    override fun loadClass(name: String): Class<*> = loadYuukaClass(name, resolve = false)
-
-    override fun loadClass(name: String, resolve: Boolean): Class<*> = loadYuukaClass(name, resolve)
-
-    private fun loadYuukaClass(name: String, resolve: Boolean): Class<*> {
+    override fun loadClass(name: String): Class<*> {
         synchronized(getClassLoadingLock(name)) {
             if (isDenied(name)) {
                 throw ClassNotFoundException("Access to host-internal class is denied: $name")
@@ -37,15 +32,12 @@ internal class YuukaPluginClassLoader(
             if (isShared(name)) {
                 try {
                     val shared = parent.loadClass(name)
-                    if (resolve) resolveClass(shared)
                     return shared
                 } catch (_: ClassNotFoundException) {
                     // 白名单类型可能由插件私有依赖提供; 父加载失败时继续 PF4J 链路.
                 }
             }
-            val loaded = super.loadClass(name)
-            if (resolve) resolveClass(loaded)
-            return loaded
+            return super.loadClass(name)
         }
     }
 
@@ -85,7 +77,7 @@ internal class YuukaPluginClassLoader(
  */
 internal class YuukaPluginLoader(
     manager: PluginManager,
-) : BasePluginLoader(manager, PluginClasspath()) {
+) : JarPluginLoader(manager) {
 
     override fun createPluginClassLoader(
         pluginPath: Path,
@@ -110,10 +102,8 @@ internal fun warnAboutBundledHostLibraries(
                 val name = entry.name
                 if (!name.endsWith(".class")) continue
                 val offending = BUNDLED_LIBRARY_PREFIXES.firstOrNull { prefix ->
-                    when (prefix) {
-                        "org/springframework/" -> !name.startsWith("org/springframework/boot/")
-                        else -> name.startsWith(prefix)
-                    }
+                    name.startsWith(prefix) &&
+                        !(prefix == "org/springframework/" && name.startsWith("org/springframework/boot/"))
                 }
                 if (offending != null) violations += offending
             }

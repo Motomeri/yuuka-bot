@@ -433,15 +433,8 @@ internal object PluginMetadataParser {
     }
 
     private fun validateRelativePath(raw: String, path: String) {
-        if (raw.startsWith("/") || raw.contains('\\') || raw.contains("://") ||
-            raw.contains('?') || raw.contains('#') || raw.any { it.isWhitespace() }
-        ) {
-            fail(path, "must be a relative path without query, fragment or whitespace")
-        }
-        val segments = raw.split('/').filter { it.isNotEmpty() }
-        if (segments.isEmpty() || segments.any { it == "." || it == ".." }) {
-            fail(path, "must not be empty or contain dot segments")
-        }
+        // 面板与动作路径相对于插件 web.basePath, 规范示例均以单个前导 '/' 表示.
+        normalizeWebPath(raw, path)
     }
 
     private fun requireObject(node: JsonNode, path: String): ObjectNode {

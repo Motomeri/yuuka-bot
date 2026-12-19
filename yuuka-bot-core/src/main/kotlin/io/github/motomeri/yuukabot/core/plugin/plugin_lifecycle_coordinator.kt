@@ -13,6 +13,8 @@ import io.github.motomeri.yuukabot.sdk.plugin.PluginRuntimeContext
 import org.slf4j.LoggerFactory
 import org.springframework.context.ApplicationContext
 import org.springframework.context.SmartLifecycle
+import org.springframework.web.servlet.function.RouterFunction
+import org.springframework.web.servlet.function.ServerResponse
 import tools.jackson.databind.node.ObjectNode
 import java.nio.file.Files
 import java.nio.file.Path
@@ -113,6 +115,13 @@ internal class PluginLifecycleCoordinator(
 
     /** 查询单个插件视图快照. */
     fun view(id: String): PluginView? = publishedViews.firstOrNull { it.id == id }
+
+    /** 宿主唯一的稳定插件路由函数, 动态委托给路由注册表. */
+    fun compositeRouter(): RouterFunction<ServerResponse> = webRegistry.compositeRouter()
+
+    /** 判断路径是否在指定插件的匿名 Web 白名单内. */
+    fun isPublicPluginPath(pluginId: String, requestPath: String): Boolean =
+        webRegistry.isPublic(pluginId, requestPath)
 
     /** 调度器当前是否处于关闭受理的 draining 状态. */
     fun isDraining(): Boolean = draining.get()

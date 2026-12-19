@@ -61,6 +61,7 @@ internal class PluginSpringBridge(
     @Synchronized
     override fun attach(plugin: AbstractYuukaPlugin, runtime: PluginRuntimeContext) {
         check(!attached.containsKey(plugin)) { "plugin instance is already attached: ${runtime.pluginId}" }
+        plugin.attach(this, runtime)
         attached[plugin] = AttachedInstance(runtime)
     }
 

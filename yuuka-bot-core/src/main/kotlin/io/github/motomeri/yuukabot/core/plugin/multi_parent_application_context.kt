@@ -40,7 +40,9 @@ internal class MultiParentApplicationContext(
         throw UnsupportedOperationException("read-only facade")
 
     override fun publishEvent(event: Any) {
-        throw UnsupportedOperationException("read-only facade")
+        // Spring 子容器 refresh 完成时会把 ContextRefreshedEvent 传给 parent; 只读地透传到
+        // 宿主事件多播器, 不修改任何 BeanFactory 或生命周期状态.
+        hostContext.publishEvent(event)
     }
 
     override fun getBean(name: String): Any {
@@ -49,8 +51,14 @@ internal class MultiParentApplicationContext(
     }
 
     override fun <T : Any> getBean(name: String, requiredType: Class<T>): T {
-        val context = contextOwningName(name) ?: throw NoSuchBeanDefinitionException(name)
-        return context.localFactory.getBean(name, requiredType)
+        // 不同依赖插件可能使用相同的局部 Bean 名但暴露不同类型; 按可见性找到首个
+        // "名称与所需类型同时匹配" 的上下文, 不能只看名称.
+        for (context in orderedContexts()) {
+            if (!context.localFactory.containsBean(name)) continue
+            if (!context.localFactory.isTypeMatch(name, requiredType)) continue
+            return context.localFactory.getBean(name, requiredType)
+        }
+        throw NoSuchBeanDefinitionException(name, "of type ${requiredType.name}")
     }
 
     override fun getBean(name: String, vararg args: Any?): Any {
@@ -126,11 +134,12 @@ internal class MultiParentApplicationContext(
     override fun isTypeMatch(name: String, typeToMatch: Class<*>): Boolean {
         for (context in orderedContexts()) {
             if (context.localFactory.containsBean(name)) {
-                return try {
+                val matches = try {
                     context.localFactory.isTypeMatch(name, typeToMatch)
                 } catch (_: NoSuchBeanDefinitionException) {
                     false
                 }
+                if (matches) return true
             }
         }
         return false
@@ -139,11 +148,12 @@ internal class MultiParentApplicationContext(
     override fun isTypeMatch(name: String, typeToMatch: ResolvableType): Boolean {
         for (context in orderedContexts()) {
             if (context.localFactory.containsBean(name)) {
-                return try {
+                val matches = try {
                     context.localFactory.isTypeMatch(name, typeToMatch)
                 } catch (_: NoSuchBeanDefinitionException) {
                     false
                 }
+                if (matches) return true
             }
         }
         return false

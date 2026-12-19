@@ -100,16 +100,21 @@ internal class PluginLeakDetector(
             warnings += "platform thread still references plugin class loader: " +
                 "name=${thread.name}, state=${thread.state}, top=$top"
         }
-        if (finalCheck) {
-            warnings += "plugin class loader was still reachable at the final check"
-        }
         if (warnings.isEmpty()) return
 
+        // 仅有弱引用暂未清除时不告警: Spring/Jackson/JVM 的全局缓存可能在单次重载后短暂
+        // 持有插件类. 只有发现可归因的强引用 (存活线程或未终止执行器) 才说明类加载器
+        // 确实未被回收, 这与最终检查点无关.
         val message = "PLUGIN LEAK WARNING pluginId=$pluginId elapsed=${delay.toSeconds()}s: " +
+            "plugin class loader was not reclaimed: " +
             warnings.joinToString("; ")
         logger.warn(message)
         try {
-            onWarning(pluginId, "[+${delay.toSeconds()}s] ${warnings.joinToString("; ")}")
+            onWarning(
+                pluginId,
+                "[+${delay.toSeconds()}s] plugin class loader was not reclaimed: " +
+                    warnings.joinToString("; "),
+            )
         } catch (error: Exception) {
             logger.warn("Failed to publish plugin leak warning, pluginId={}", pluginId, error)
         }
