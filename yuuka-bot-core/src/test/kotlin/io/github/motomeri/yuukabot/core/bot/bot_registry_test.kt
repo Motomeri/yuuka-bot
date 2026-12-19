@@ -192,12 +192,14 @@ class BotRegistryTest {
         assertTrue(offlineEvents.all { it.reason == "connection closed" })
         assertTrue(offlineEvents.all { it.occurredAt == firstOffline })
         assertTrue(registry.onlineBotInfos().isEmpty())
-        assertTrue(registry.binding(alice)!!.info.online.not())
+        assertNull(registry.binding(alice))
+        assertNull(registry.binding(bob))
 
         connection.registerBot(alice, "Again")
         connection.unregisterBot(alice)
         assertTrue(offlineEvents.size == 2)
-        assertFalse(registry.binding(alice)!!.info.online)
+        assertNull(registry.binding(alice))
+        assertTrue(connection.closed.get())
     }
 
     @Test
@@ -209,7 +211,7 @@ class BotRegistryTest {
 
         first.close()
 
-        assertFalse(registry.binding(alice)!!.info.online)
+        assertNull(registry.binding(alice))
         assertTrue(registry.binding(bob)!!.info.online)
         assertEquals(listOf(bob), registry.onlineBotInfos().map { it.botId })
         assertEquals(listOf(bob), registry.onlineBotInfos("qq").map { it.botId })
@@ -251,17 +253,97 @@ class BotRegistryTest {
     }
 
     @Test
-    fun `连接 ID 唯一且重连后保留原身份`() {
+    fun `关闭后同一适配器插件的新连接可接管 BotId 且旧连接不能复活`() {
         val registry = BotRegistry(eventBus, clock)
-        val adapter = FakeBotAdapter()
-        val first = registry.openConnection("adapter-qq", adapter) {}
-        val second = registry.openConnection("adapter-qq", adapter) {}
+        val firstAdapter = FakeBotAdapter()
+        val first = registry.openConnection("adapter-qq", firstAdapter) {}
+        first.registerBot(alice, "Before reconnect")
+        first.close()
 
-        assertNotEquals(first.connectionId, second.connectionId)
+        val replacementAdapter = FakeBotAdapter()
+        val replacement = registry.openConnection("adapter-qq", replacementAdapter) {}
+        assertNotEquals(first.connectionId, replacement.connectionId)
+        replacement.registerBot(alice, "After reconnect")
+
+        val info = assertNotNull(registry.binding(alice)).info
+        assertEquals(replacement.connectionId, info.connectionId)
+        assertEquals("After reconnect", info.displayName)
+        assertTrue(info.online)
+        assertEquals(2, onlineEvents.size)
+        assertEquals(1, offlineEvents.size)
+
+        first.registerBot(alice, "Alice")
+        first.unregisterBot(alice)
+
+        val unchanged = assertNotNull(registry.binding(alice)).info
+        assertEquals(replacement.connectionId, unchanged.connectionId)
+        assertTrue(unchanged.online)
+        assertEquals(1, offlineEvents.size)
+        assertFalse(registry.isOwnedBy(alice, "adapter-qq", first.connectionId))
+    }
+
+    @Test
+    fun `关闭连接移除离线绑定但不重复发布离线事件并允许同插件接管`() {
+        val first = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
+        first.registerBot(alice, "Alice")
+        first.unregisterBot(alice)
+        assertEquals(1, offlineEvents.size)
+        assertFalse(assertNotNull(registry.binding(alice)).info.online)
+
+        first.close()
+
+        assertNull(registry.binding(alice))
+        assertEquals(1, offlineEvents.size)
+
+        val replacement = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
+        replacement.registerBot(alice, "Replacement")
+        assertEquals(2, onlineEvents.size)
+        assertEquals(replacement.connectionId, assertNotNull(registry.binding(alice)).info.connectionId)
+    }
+
+    @Test
+    fun `连接关闭后其它插件不能抢占租约直到原插件释放`() {
+        val first = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
         first.registerBot(alice, "Alice")
         first.close()
-        first.registerBot(alice, "Alice")
 
-        assertEquals(first.connectionId, registry.binding(alice)!!.info.connectionId)
+        val otherPlugin = registry.openConnection("another-plugin", FakeBotAdapter()) {}
+        otherPlugin.registerBot(alice, "Intruder")
+
+        assertNull(registry.binding(alice))
+        assertTrue(onlineEvents.size == 1)
+
+        val samePlugin = registry.openConnection("adapter-qq", FakeBotAdapter()) {}
+        samePlugin.registerBot(alice, "Replacement")
+        assertTrue(assertNotNull(registry.binding(alice)).info.online)
+
+        samePlugin.close()
+        assertEquals(1, registry.releasePlugin("adapter-qq"))
+        otherPlugin.registerBot(alice, "Now allowed")
+
+        assertEquals("another-plugin", assertNotNull(registry.binding(alice)).info.adapterPluginId)
+        assertEquals(3, onlineEvents.size)
+    }
+
+    @Test
+    fun `插件卸载回收活动连接并释放其全部 Bot 租约`() {
+        val firstAdapter = FakeBotAdapter()
+        val first = registry.openConnection("adapter-qq", firstAdapter) {}
+        first.registerBot(alice, "Alice")
+        first.registerBot(bob, "Bob")
+
+        val released = registry.releasePlugin("adapter-qq")
+
+        assertEquals(2, released)
+        assertTrue(first.closed.get())
+        assertNull(registry.binding(alice))
+        assertNull(registry.binding(bob))
+        assertTrue(registry.onlineBotInfos().isEmpty())
+        assertEquals(setOf(alice, bob), offlineEvents.map { it.botId }.toSet())
+
+        val otherPlugin = registry.openConnection("another-plugin", FakeBotAdapter()) {}
+        otherPlugin.registerBot(alice, "Next owner")
+        assertTrue(assertNotNull(registry.binding(alice)).info.online)
+        assertEquals(0, registry.releasePlugin("adapter-qq"))
     }
 }

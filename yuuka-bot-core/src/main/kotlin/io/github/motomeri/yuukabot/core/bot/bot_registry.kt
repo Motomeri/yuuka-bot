@@ -31,8 +31,9 @@ internal data class BotBinding(
  *
  * 以 BotId 为键维护 [BotBinding], 以 `(adapterPluginId, connectionId)` 判定注册身份.
  * 同一身份再次注册视为重连, 不同身份占用已有 BotId 时拒绝后来者; 注销只把 Bot 标记离线,
- * 保留记录直到适配器插件卸载时由未来的生命周期集成清理. 所有状态修改串行执行且不持有
- * 锁调用适配器或发布事件, 避免业务监听器重入造成死锁.
+ * 连接关闭时原子移除该连接的绑定, 但保留 BotId 对适配器插件 ID 的租约, 使同一插件的新连接
+ * 可以接管而其它插件仍不能抢占. [releasePlugin] 在插件卸载时清除租约. 所有状态修改串行
+ * 执行, 且锁外才调用适配器或发布事件, 避免业务监听器重入造成死锁.
  *
  * @param eventBus 发布 Bot 上线与离线事件的同步事件总线.
  * @param clock 生成连接时间的时钟, 测试可注入可控时钟.
@@ -44,13 +45,15 @@ internal class BotRegistry(
 
     private val lock = Any()
     private val bindings = LinkedHashMap<BotId, BotBinding>()
+    private val pluginLeases = LinkedHashMap<BotId, String>()
+    private val activeConnections = LinkedHashSet<AdapterConnection>()
 
     /**
      * 创建一次适配器连接, 但尚未启动适配器.
      *
      * @param adapterPluginId 拥有该连接的适配器插件 ID.
      * @param adapter 将被该连接启动并管理的适配器.
-     * @param eventPublisher 连接发布入站事件的内部入口; 当前仅由测试或未来插件集成装配.
+     * @param eventPublisher 连接发布入站事件的内部入口; 生产装配由受信连接工厂提供.
      * @return 携带唯一连接 ID 的宿主回调.
      * @throws IllegalArgumentException 插件 ID 为空或适配器平台不是合法命名空间时抛出.
      */
@@ -64,13 +67,17 @@ internal class BotRegistry(
         }
         requireValidPlatform(adapter.platform)
 
-        return AdapterConnection(
+        val connection = AdapterConnection(
             registry = this,
             adapterPluginId = adapterPluginId,
             connectionId = UUID.randomUUID().toString(),
             adapter = adapter,
             eventPublisher = eventPublisher,
         )
+        synchronized(lock) {
+            activeConnections += connection
+        }
+        return connection
     }
 
     /**
@@ -184,9 +191,11 @@ internal class BotRegistry(
     }
 
     /**
-     * 清理一个已经关闭的连接留下的在线状态并发布离线事件.
+     * 终止连接租约: 移除该连接的全部绑定并为其在线 Bot 发布离线事件.
      *
-     * 由 [AdapterConnection.close] 在首次关闭时调用; 离线记录本身仍保留.
+     * 由 [AdapterConnection.close] 在首次关闭时调用. 绑定移除后, 同一 `adapterPluginId`
+     * 的新连接可以立即注册相同 BotId; 其它插件仍受 BotId 的插件租约限制. 已关闭连接
+     * 不能再次注册或发布.
      *
      * @param connection 已经标记为关闭的连接.
      */
@@ -195,17 +204,22 @@ internal class BotRegistry(
         val occurredAt = clock.instant()
 
         synchronized(lock) {
-            for ((botId, binding) in bindings.toList()) {
-                if (!binding.belongsTo(connection) || !binding.info.online) {
+            activeConnections.remove(connection)
+            val iterator = bindings.entries.iterator()
+            while (iterator.hasNext()) {
+                val (botId, binding) = iterator.next()
+                if (!binding.belongsTo(connection)) {
                     continue
                 }
 
-                bindings[botId] = binding.copy(info = binding.info.copy(online = false))
-                offlineEvents += BotOfflineEvent(
-                    botId = botId,
-                    reason = "connection closed",
-                    occurredAt = occurredAt,
-                )
+                if (binding.info.online) {
+                    offlineEvents += BotOfflineEvent(
+                        botId = botId,
+                        reason = "connection closed",
+                        occurredAt = occurredAt,
+                    )
+                }
+                iterator.remove()
             }
         }
 
@@ -223,9 +237,47 @@ internal class BotRegistry(
     }
 
     /**
+     * 回收一个适配器插件持有的全部连接与 BotId 租约.
+     *
+     * 由未来的插件生命周期在卸载时调用: 关闭仍活动的连接, 为在线 Bot 发布离线事件, 再清除
+     * BotId 的插件租约. 关闭后旧连接保持终止状态; 租约清除后其它插件才可注册同平台 BotId.
+     *
+     * @param adapterPluginId 已被宿主确认卸载的适配器插件 ID.
+     * @return 本次清除的 BotId 租约数量.
+     */
+    fun releasePlugin(adapterPluginId: String): Int {
+        require(adapterPluginId.isNotBlank()) {
+            "Adapter plugin ID must not be blank"
+        }
+
+        val ownedConnections = synchronized(lock) {
+            activeConnections.filter { it.adapterPluginId == adapterPluginId }
+        }
+        ownedConnections.forEach { connection -> connection.close() }
+
+        val releasedLeases = synchronized(lock) {
+            val count = pluginLeases.values.count { it == adapterPluginId }
+            val iterator = pluginLeases.entries.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().value == adapterPluginId) {
+                    iterator.remove()
+                }
+            }
+            count
+        }
+        logger.info(
+            "Released Bot leases for adapter plugin: adapterPluginId={}, releasedLeases={}",
+            adapterPluginId,
+            releasedLeases,
+        )
+        return releasedLeases
+    }
+
+    /**
      * 按连接身份判断一个 Bot 是否归该连接所有.
      *
-     * 离线但仍保留的记录仍属于原连接, 用于拒绝越权注销和发布; 是否在线由管线另行校验.
+     * 仍在活动连接中的离线记录属于原连接, 用于拒绝越权注销和发布; 是否在线由管线另行校验.
+     * 连接关闭后绑定被移除, 此查询返回 false.
      *
      * @param botId Bot 标识.
      * @param adapterPluginId 发起操作的适配器插件 ID.
@@ -240,7 +292,7 @@ internal class BotRegistry(
         }
 
     /**
-     * 查询 Bot 的内部绑定, 包括离线记录.
+     * 查询 Bot 的内部绑定, 包括活动连接上的离线记录; 已关闭连接的绑定已被移除.
      *
      * @param botId Bot 标识.
      * @return 绑定快照, 未注册时为 null.
@@ -300,6 +352,15 @@ internal class BotRegistry(
                 conflict = true,
             )
         }
+        if (existing == null) {
+            val leasedPluginId = pluginLeases[botId]
+            if (leasedPluginId != null && leasedPluginId != connection.adapterPluginId) {
+                return RegistrationOutcome.Rejected(
+                    reason = "BotId is reserved by adapterPluginId='$leasedPluginId'",
+                    conflict = true,
+                )
+            }
+        }
 
         val connectedAt = clock.instant()
         val capabilitiesSnapshot = capabilities.copy(
@@ -315,6 +376,7 @@ internal class BotRegistry(
             connectedAt = connectedAt,
         )
         bindings[botId] = BotBinding(info = info, adapter = connection.adapter)
+        pluginLeases[botId] = connection.adapterPluginId
 
         return RegistrationOutcome.Accepted(
             info = info,
