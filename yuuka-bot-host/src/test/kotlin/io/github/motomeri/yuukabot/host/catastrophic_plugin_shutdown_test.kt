@@ -20,12 +20,7 @@ class CatastrophicPluginShutdownTest {
             .toAbsolutePath().normalize()
         TestPluginBundles.buildBadPlugins(home.resolve("plugins"))
         val previousHome = System.getProperty("yuuka.home")
-        val originalLog = Path.of(previousHome).resolve("logs").resolve("yuuka-bot.log")
-        val beforeStopErrors = if (Files.exists(originalLog)) {
-            Files.readAllLines(originalLog).count { it.contains("Plugin onStop hook failed: id=it-bad-stop") }
-        } else {
-            0
-        }
+        val appLog = home.resolve("logs").resolve("yuuka-bot.log")
         try {
             System.setProperty("yuuka.home", home.toString())
             val context = SpringApplicationBuilder(YuukaBotApplication::class.java)
@@ -42,9 +37,9 @@ class CatastrophicPluginShutdownTest {
             context.close()
 
             assertFalse(context.isActive)
-            val log = Files.readString(originalLog)
+            val log = Files.readString(appLog)
             val stopErrors = log.lines().count { it.contains("Plugin onStop hook failed: id=it-bad-stop") }
-            assertTrue(stopErrors > beforeStopErrors, log.takeLast(4_000))
+            assertTrue(stopErrors >= 1, log.takeLast(4_000))
             assertTrue(log.contains("Plugin system stopped"), log.takeLast(4_000))
         } finally {
             if (previousHome == null) System.clearProperty("yuuka.home")

@@ -1,9 +1,13 @@
 package io.github.motomeri.yuukabot.core.plugin
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
-import io.github.motomeri.yuukabot.api.adapter.AdapterProvider
+import io.github.motomeri.yuukabot.api.adapter.PlatformAdapterProvider
+import io.github.motomeri.yuukabot.api.bot.BotCatalog
+import io.github.motomeri.yuukabot.api.bot.BotOperations
+import io.github.motomeri.yuukabot.api.bot.BotRouting
+import io.github.motomeri.yuukabot.api.bot.BotViewQuery
 import io.github.motomeri.yuukabot.api.message.MessageSegmentCodec
 import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
+import io.github.motomeri.yuukabot.core.bot.BotSystem
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.sdk.plugin.AbstractYuukaPlugin
 import io.github.motomeri.yuukabot.sdk.plugin.PluginBridge
@@ -25,14 +29,14 @@ import java.util.concurrent.atomic.AtomicLong
  * 异常交回 PF4J 标记 FAILED, 不留下半初始化实例.
  *
  * @param hostContext 宿主根 Spring 上下文.
- * @param botBus 宿主全局 Bot 总线.
+ * @param botSystem 宿主 Bot v2 运行时.
  * @param messageSegments 宿主消息段服务, 用于动态挂载插件 Codec.
  * @param extensions 插件贡献注册表.
  * @param adapterSupervisor 受信适配器监督者.
  */
 internal class PluginSpringBridge(
     private val hostContext: ApplicationContext,
-    private val botBus: BotBus,
+    private val botSystem: BotSystem,
     private val messageSegments: MessageSegmentsImpl,
     private val extensions: PluginExtensionRegistry,
     private val adapterSupervisor: AdapterSupervisor,
@@ -89,7 +93,7 @@ internal class PluginSpringBridge(
                 state.codecRegistrations = registrations
                 startHookInvoked = true
                 plugin.invokeOnStartForHost(runtime)
-                val adapterProviders = context.getBeansOfType(AdapterProvider::class.java)
+                val adapterProviders = context.getBeansOfType(PlatformAdapterProvider::class.java)
                 adapterSupervisor.start(runtime.pluginId, adapterProviders)
                 logger.info("Plugin started: id={}, version={}", runtime.pluginId, runtime.pluginVersion)
             } catch (error: Throwable) {
@@ -263,8 +267,11 @@ internal class PluginSpringBridge(
         factory.registerSingleton("yuukaPluginWebRoutes", scope.web)
         runtime.config?.let { factory.registerSingleton("yuukaPluginConfig", it) }
         runtime.rawConfig?.let { factory.registerSingleton("yuukaPluginRawConfig", it) }
-        // 注入这两个宿主单例可避免同一接口被父链重复解析; 实例与宿主全局 Bean 相同.
-        factory.registerSingleton("yuukaPluginBotBus", botBus)
+        // 注入宿主单例可避免同一接口被父链重复解析; 实例与宿主全局 Bean 相同.
+        factory.registerSingleton("yuukaPluginBotCatalog", botSystem)
+        factory.registerSingleton("yuukaPluginBotViewQuery", botSystem)
+        factory.registerSingleton("yuukaPluginBotOperations", botSystem)
+        factory.registerSingleton("yuukaPluginBotRouting", botSystem)
 
         if (metadata.basePackages.isNotEmpty()) {
             context.scan(*metadata.basePackages.toTypedArray())
@@ -280,7 +287,7 @@ internal class PluginSpringBridge(
         scope: PluginScope,
     ): List<AutoCloseable> {
         val adapterProviders = context.getBeansOfType(
-            io.github.motomeri.yuukabot.api.adapter.AdapterProvider::class.java,
+            PlatformAdapterProvider::class.java,
         )
         if (adapterProviders.isNotEmpty() && metadata.unloadable) {
             throw IllegalStateException("adapter plugin must not be unloadable")

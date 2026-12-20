@@ -1,7 +1,9 @@
 package io.github.motomeri.yuukabot.host
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
 import io.github.motomeri.yuukabot.api.bot.BotId
+import io.github.motomeri.yuukabot.api.bot.BotOperations
+import io.github.motomeri.yuukabot.api.bot.BotCatalog
+import io.github.motomeri.yuukabot.api.bot.BotViewQuery
 import io.github.motomeri.yuukabot.api.event.EventBus
 import io.github.motomeri.yuukabot.api.event.HostReadyEvent
 import io.github.motomeri.yuukabot.api.message.CommonSegmentTypes
@@ -39,7 +41,13 @@ class YuukaBotApplicationTests {
     private lateinit var eventBus: EventBus
 
     @Autowired
-    private lateinit var botBus: BotBus
+    private lateinit var botCatalog: BotCatalog
+
+    @Autowired
+    private lateinit var botOperations: BotOperations
+
+    @Autowired
+    private lateinit var botView: BotViewQuery
 
     @Autowired
     private lateinit var messageSegments: MessageSegments
@@ -57,9 +65,10 @@ class YuukaBotApplicationTests {
         assertTrue(eventBus is EventBusImpl)
         assertNotNull(messageSegments)
 
-        assertTrue(botBus.bots().isEmpty())
-        assertNull(botBus.bot(BotId.parse("qq:10001")))
-        assertNull(botBus.capabilities(BotId.parse("qq:10001")))
+        assertTrue(botCatalog.snapshot().isEmpty())
+        assertNull(botCatalog.get(BotId.parse("qq:10001")))
+        assertNull(botOperations.bot(BotId.parse("qq:10001")))
+        assertNull(botView.view(BotId.parse("qq:10001")))
 
         val runtime = context.getBean("botRuntime")
         val running = runtime.javaClass.getMethod("isRunning").invoke(runtime) as Boolean
@@ -92,7 +101,7 @@ class YuukaBotApplicationTests {
                 .startsWith(home.toAbsolutePath().normalize()),
         )
         val content = Files.readString(logFile)
-        assertTrue(content.contains("Bot runtime started: onlineBots=0"))
+        assertTrue(content.contains("Bot runtime v2 started: activeBots=0"))
         assertTrue(content.contains("Host ready: publishing event"))
         assertTrue(content.contains("[pluginId=host]"))
         assertTrue(content.contains("INFO"))

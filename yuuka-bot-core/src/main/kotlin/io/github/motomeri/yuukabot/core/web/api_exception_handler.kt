@@ -57,6 +57,7 @@ internal class ApiExceptionHandler {
         "AUTH_RATE_LIMITED" -> 429
         "CSRF_INVALID" -> 403
         "PLUGIN_NOT_FOUND" -> 404
+        "BOT_NOT_FOUND" -> 404
         "PLUGIN_BUSY", "PLUGIN_NOT_UNLOADABLE", "PLUGIN_NOT_LOADABLE",
         "PLUGIN_DEPENDENCY_NOT_READY" -> 409
         "PLUGIN_OPERATION_FAILED" -> 500

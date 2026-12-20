@@ -1,11 +1,14 @@
 package io.github.motomeri.yuukabot.core.event
 
 import io.github.motomeri.yuukabot.api.event.BotEvent
+import io.github.motomeri.yuukabot.api.event.BotObservedEnvelope
 import io.github.motomeri.yuukabot.api.event.EventBus
+import io.github.motomeri.yuukabot.api.event.EventDeduplication
 import io.github.motomeri.yuukabot.api.event.EventListener
 import io.github.motomeri.yuukabot.api.event.Subscription
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,12 +29,14 @@ class EventBusImpl : EventBus {
     override fun <T : BotEvent> subscribe(
         type: Class<T>,
         priority: Int,
+        deduplication: EventDeduplication,
         listener: EventListener<T>,
     ): Subscription {
         val registration = Registration(
             type = type,
             priority = priority,
             order = nextOrder.getAndIncrement(),
+            deduplication = deduplication,
             listener = listener,
         )
         registrations.add(registration)
@@ -73,14 +78,27 @@ class EventBusImpl : EventBus {
         private val type: Class<T>,
         val priority: Int,
         val order: Long,
+        private val deduplication: EventDeduplication,
         private val listener: EventListener<T>,
     ) : Subscription {
 
         val closed = AtomicBoolean(false)
+        private val seenLogicalEvents: MutableSet<DedupKey>? =
+            if (deduplication == EventDeduplication.DISTINCT_LOGICAL_EVENT) ConcurrentHashMap.newKeySet() else null
 
         fun deliver(event: BotEvent) {
             if (!type.isInstance(event)) {
                 return
+            }
+            if (seenLogicalEvents != null && event is BotObservedEnvelope) {
+                val key = DedupKey(
+                    platform = event.observerBotId.value.namespace,
+                    installationEpoch = event.installationEpoch.value,
+                    logicalEventId = event.logicalEventId.value,
+                )
+                if (!seenLogicalEvents.add(key)) {
+                    return
+                }
             }
 
             listener.onEvent(type.cast(event))
@@ -101,4 +119,6 @@ class EventBusImpl : EventBus {
             compareByDescending<Registration<*>> { it.priority }
                 .thenBy { it.order }
     }
+
+    private data class DedupKey(val platform: String, val installationEpoch: String, val logicalEventId: String)
 }

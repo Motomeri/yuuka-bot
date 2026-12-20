@@ -1,6 +1,10 @@
 package io.github.motomeri.yuukabot.sdk.plugin
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
+import io.github.motomeri.yuukabot.api.bot.BotCatalog
+import io.github.motomeri.yuukabot.api.bot.BotOperations
+import io.github.motomeri.yuukabot.api.bot.BotRouting
+import io.github.motomeri.yuukabot.api.bot.BotViewQuery
+import io.github.motomeri.yuukabot.api.bot.HostInstanceId
 import io.github.motomeri.yuukabot.api.config.PluginConfig
 import io.github.motomeri.yuukabot.api.event.EventBus
 import io.github.motomeri.yuukabot.sdk.web.PluginWebRoutes
@@ -15,7 +19,11 @@ import java.nio.file.Path
  * @property pluginVersion 本次启动元数据版本.
  * @property homeDirectory 宿主运行目录 YUUKA_HOME.
  * @property dataDirectory 该插件专属数据目录.
- * @property botBus 宿主全局 Bot 总线.
+ * @property hostInstanceId 当前宿主进程标识.
+ * @property botCatalog 当前已连接 Bot 目录的只读投影.
+ * @property botView 物化读模型查询.
+ * @property botOperations 显式 Bot 动作入口.
+ * @property botRouting 独立自动路由入口.
  * @property eventBus 该插件的同步作用域事件总线.
  * @property scheduler 该插件专属调度器.
  * @property web 该插件的函数式 Web 路由注册入口.
@@ -27,7 +35,11 @@ class PluginRuntimeContext(
     val pluginVersion: String,
     val homeDirectory: Path,
     val dataDirectory: Path,
-    val botBus: BotBus,
+    val hostInstanceId: HostInstanceId,
+    val botCatalog: BotCatalog,
+    val botView: BotViewQuery,
+    val botOperations: BotOperations,
+    val botRouting: BotRouting,
     val eventBus: EventBus,
     val scheduler: PluginScheduler,
     val web: PluginWebRoutes,

@@ -1,6 +1,5 @@
 package io.github.motomeri.yuukabot.core.plugin
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
 import io.github.motomeri.yuukabot.api.management.PluginOperationReport
 import io.github.motomeri.yuukabot.api.management.PluginRescanReport
 import io.github.motomeri.yuukabot.api.management.PluginState
@@ -8,6 +7,7 @@ import io.github.motomeri.yuukabot.api.management.PluginView
 import io.github.motomeri.yuukabot.api.management.ConfigReloadReport
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
 import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
+import io.github.motomeri.yuukabot.core.bot.BotSystem
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.sdk.plugin.AbstractYuukaPlugin
 import io.github.motomeri.yuukabot.sdk.plugin.PluginRuntimeContext
@@ -69,7 +69,7 @@ internal data class PluginLifecycleSettings(
  * @param pluginsDirectory 运行目录的插件 JAR 目录.
  * @param hostHome 运行目录 YUUKA_HOME.
  * @param hostContext 宿主根 Spring 上下文.
- * @param botBus 宿主 Bot 总线.
+ * @param botSystem 宿主 Bot v2 运行时.
  * @param messageSegments 宿主消息段服务.
  * @param globalEventBus 宿主全局事件总线.
  * @param configManager 插件配置管理器.
@@ -80,7 +80,7 @@ internal class PluginLifecycleCoordinator(
     private val pluginsDirectory: Path,
     private val hostHome: Path,
     hostContext: ApplicationContext,
-    private val botBus: BotBus,
+    private val botSystem: BotSystem,
     messageSegments: MessageSegmentsImpl,
     globalEventBus: EventBusImpl,
     private val configManager: PluginConfigManager,
@@ -99,7 +99,7 @@ internal class PluginLifecycleCoordinator(
     private val manager = YuukaPluginManager(pluginsDirectory)
     private val bridge = PluginSpringBridge(
         hostContext,
-        botBus,
+        botSystem,
         messageSegments,
         extensions,
         adapterSupervisor,
@@ -548,7 +548,11 @@ internal class PluginLifecycleCoordinator(
                     pluginVersion = metadata.version,
                     homeDirectory = hostHome,
                     dataDirectory = hostHome.resolve("data").resolve(id),
-                    botBus = botBus,
+                    hostInstanceId = botSystem.hostInstanceId,
+                    botCatalog = botSystem,
+                    botView = botSystem,
+                    botOperations = botSystem,
+                    botRouting = botSystem,
                     eventBus = scope.eventBus,
                     scheduler = scope.scheduler,
                     web = scope.web,

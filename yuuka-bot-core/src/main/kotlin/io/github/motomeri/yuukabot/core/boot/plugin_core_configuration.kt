@@ -1,10 +1,9 @@
 package io.github.motomeri.yuukabot.core.boot
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
 import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
-import io.github.motomeri.yuukabot.core.bot.BotConnectionFactory
-import io.github.motomeri.yuukabot.core.bot.BotRegistry
+import io.github.motomeri.yuukabot.core.bot.BotSystem
+import io.github.motomeri.yuukabot.core.ingress.ManagedIngressService
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import io.github.motomeri.yuukabot.core.plugin.PluginConfigManager
 import io.github.motomeri.yuukabot.core.plugin.PluginLifecycleCoordinator
@@ -14,6 +13,7 @@ import io.github.motomeri.yuukabot.core.web.HostShutdownService
 import io.github.motomeri.yuukabot.core.web.PluginWebAsyncGuardFilter
 import org.springframework.boot.web.servlet.FilterRegistrationBean
 import org.springframework.context.ApplicationContext
+import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.env.Environment
@@ -40,15 +40,15 @@ internal class PluginCoreConfiguration {
 
     @Bean
     fun adapterSupervisor(
-        connectionFactory: BotConnectionFactory,
-        botRegistry: BotRegistry,
-    ): AdapterSupervisor = AdapterSupervisor(connectionFactory, botRegistry)
+        @Qualifier("botSystem") botSystem: BotSystem,
+        ingress: ManagedIngressService,
+    ): AdapterSupervisor = AdapterSupervisor(botSystem, ingress)
 
     @Bean
     fun pluginLifecycleCoordinator(
         environment: Environment,
         hostContext: ApplicationContext,
-        botBus: BotBus,
+        @Qualifier("botSystem") botSystem: BotSystem,
         messageSegments: MessageSegmentsImpl,
         eventBus: EventBusImpl,
         configManager: PluginConfigManager,
@@ -57,7 +57,7 @@ internal class PluginCoreConfiguration {
         pluginsDirectory = Path.of(requireProperty(environment, HostRuntimeProperties.PLUGINS_DIRECTORY)),
         hostHome = Path.of(requireProperty(environment, HostRuntimeProperties.HOME)),
         hostContext = hostContext,
-        botBus = botBus,
+        botSystem = botSystem,
         messageSegments = messageSegments,
         globalEventBus = eventBus,
         configManager = configManager,

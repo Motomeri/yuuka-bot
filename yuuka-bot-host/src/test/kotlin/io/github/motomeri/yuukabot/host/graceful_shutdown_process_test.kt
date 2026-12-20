@@ -69,11 +69,9 @@ class GracefulShutdownProcessTest {
         val logFile = processHome.resolve("logs").resolve("yuuka-bot.log")
         assertTrue(Files.isRegularFile(logFile), "子进程应生成 $logFile")
         val logContent = Files.readString(logFile)
-        assertTrue(logContent.contains("Bot runtime started: onlineBots=0"))
+        assertTrue(logContent.contains("Bot runtime v2 started: activeBots=0"))
         assertTrue(logContent.contains("Host ready: publishing event"))
-        assertTrue(logContent.contains("Stopping Bot runtime"))
-        assertTrue(logContent.contains("Inbound message pipeline drained"))
-        assertTrue(logContent.contains("Bot runtime stopped"))
+        assertTrue(logContent.contains("Bot runtime v2 stopped"))
         assertFalse(
             logContent.contains(" WARN ") ||
                 logContent.contains(" ERROR ") ||

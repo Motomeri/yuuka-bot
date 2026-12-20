@@ -11,6 +11,7 @@ dependencies {
     implementation(libs.spring.context)
     implementation(libs.spring.webmvc)
     implementation(libs.pf4j)
+    implementation(libs.java.websocket)
     implementation(libs.jackson.module.kotlin)
     implementation(libs.slf4j.api)
     compileOnly(libs.jakarta.servlet.api)

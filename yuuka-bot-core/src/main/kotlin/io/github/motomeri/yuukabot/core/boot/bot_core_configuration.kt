@@ -1,20 +1,18 @@
 package io.github.motomeri.yuukabot.core.boot
 
-import io.github.motomeri.yuukabot.api.bot.BotBus
-import io.github.motomeri.yuukabot.core.bot.BotConnectionFactory
-import io.github.motomeri.yuukabot.core.bot.BotConnectionFactoryImpl
-import io.github.motomeri.yuukabot.core.bot.BotBusImpl
-import io.github.motomeri.yuukabot.core.bot.BotRegistry
+import io.github.motomeri.yuukabot.api.bot.BotCatalog
+import io.github.motomeri.yuukabot.api.bot.BotOperations
+import io.github.motomeri.yuukabot.api.bot.BotRouting
+import io.github.motomeri.yuukabot.api.bot.BotViewQuery
+import io.github.motomeri.yuukabot.core.bot.BotSystem
 import io.github.motomeri.yuukabot.core.bot.BotRuntime
-import io.github.motomeri.yuukabot.core.bot.BotRuntimeSettings
-import io.github.motomeri.yuukabot.core.bot.ConversationMembership
-import io.github.motomeri.yuukabot.core.bot.Deduplicator
-import io.github.motomeri.yuukabot.core.bot.MessagePipeline
-import io.github.motomeri.yuukabot.core.bot.SendRouter
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
+import io.github.motomeri.yuukabot.core.ingress.ManagedIngressService
 import io.github.motomeri.yuukabot.core.message.MessageSegmentsImpl
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.context.annotation.Primary
+import org.springframework.beans.factory.annotation.Qualifier
 import java.time.Clock
 
 /**
@@ -30,77 +28,52 @@ internal class BotCoreConfiguration {
     private val clock: Clock = Clock.systemUTC()
 
     @Bean
-    fun botRuntimeSettings(): BotRuntimeSettings = BotRuntimeSettings()
-
-    @Bean
     fun eventBus(): EventBusImpl = EventBusImpl()
 
     @Bean
     fun messageSegments(): MessageSegmentsImpl = MessageSegmentsImpl()
 
     @Bean
-    fun conversationMembership(settings: BotRuntimeSettings): ConversationMembership =
-        ConversationMembership(ttl = settings.membershipTtl, clock = clock)
+    fun botSystem(eventBus: EventBusImpl): BotSystem = BotSystem(eventBus = eventBus, clock = clock)
 
     @Bean
-    fun deduplicator(settings: BotRuntimeSettings): Deduplicator =
-        Deduplicator(
-            window = settings.deduplicationWindow,
-            capacity = settings.deduplicationCapacity,
-            clock = clock,
-        )
+    @Primary
+    fun botCatalog(@Qualifier("botSystem") botSystem: BotSystem): BotCatalog = object : BotCatalog {
+        override fun snapshot() = botSystem.snapshot()
+        override fun get(botId: io.github.motomeri.yuukabot.api.bot.BotId) = botSystem.get(botId)
+    }
 
     @Bean
-    fun botRegistry(eventBus: EventBusImpl): BotRegistry =
-        BotRegistry(eventBus = eventBus, clock = clock)
+    @Primary
+    fun botViewQuery(@Qualifier("botSystem") botSystem: BotSystem): BotViewQuery = object : BotViewQuery {
+        override fun view(botId: io.github.motomeri.yuukabot.api.bot.BotId) = botSystem.view(botId)
+    }
 
     @Bean
-    fun messagePipeline(
-        eventBus: EventBusImpl,
-        botRegistry: BotRegistry,
-        deduplicator: Deduplicator,
-        membership: ConversationMembership,
-        settings: BotRuntimeSettings,
-    ): MessagePipeline = MessagePipeline(
-        eventBus = eventBus,
-        botRegistry = botRegistry,
-        deduplicator = deduplicator,
-        membership = membership,
-        maxQueueSize = settings.conversationQueueCapacity,
-    )
+    @Primary
+    fun botOperations(@Qualifier("botSystem") botSystem: BotSystem): BotOperations = object : BotOperations {
+        override fun bot(botId: io.github.motomeri.yuukabot.api.bot.BotId) = botSystem.bot(botId)
+    }
 
     @Bean
-    fun sendRouter(
-        botRegistry: BotRegistry,
-        membership: ConversationMembership,
-    ): SendRouter = SendRouter(botRegistry = botRegistry, membership = membership)
+    @Primary
+    fun botRouting(@Qualifier("botSystem") botSystem: BotSystem): BotRouting = object : BotRouting {
+        override fun sendAuto(
+            target: io.github.motomeri.yuukabot.api.message.MessageTarget,
+            message: io.github.motomeri.yuukabot.api.bot.UnboundOutboundMessage,
+        ) = botSystem.sendAuto(target, message)
+    }
 
     @Bean
-    fun botBus(botRegistry: BotRegistry, sendRouter: SendRouter): BotBus =
-        BotBusImpl(botRegistry = botRegistry, sendRouter = sendRouter)
-
-    @Bean
-    fun botConnectionFactory(
-        botRegistry: BotRegistry,
-        pipeline: MessagePipeline,
-    ): BotConnectionFactory = BotConnectionFactoryImpl(
-        botRegistry = botRegistry,
-        pipeline = pipeline,
-    )
+    fun managedIngressService(): ManagedIngressService = ManagedIngressService()
 
     @Bean
     fun botRuntime(
         eventBus: EventBusImpl,
-        botRegistry: BotRegistry,
-        pipeline: MessagePipeline,
-        membership: ConversationMembership,
-        settings: BotRuntimeSettings,
+        @Qualifier("botSystem") botSystem: BotSystem,
     ): BotRuntime = BotRuntime(
         eventBus = eventBus,
-        botRegistry = botRegistry,
-        pipeline = pipeline,
-        membership = membership,
-        settings = settings,
+        botSystem = botSystem,
         clock = clock,
     )
 }

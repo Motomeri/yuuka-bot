@@ -117,3 +117,29 @@ data class HealthResponse(
     val version: String,
     val uptimeSeconds: Long,
 )
+
+/** 显式要求某 Bot 放弃逐条续传的宿主管理请求. */
+data class ForceResyncRequest(val reason: String = "")
+
+/** forceResyncBot 的管理结果; accepted=false 表示 BotId 当前不存在. */
+data class ForceResyncReport(
+    val botId: String,
+    val accepted: Boolean,
+    val reason: String,
+)
+
+/** 宿主 Bot 管理审计条目的只读视图. */
+data class BotAuditView(
+    val occurredAt: Instant,
+    val action: String,
+    val botId: String,
+    val reason: String,
+    val connectionId: String?,
+    val result: String,
+)
+
+/** 长期平台桥重建结果. */
+data class BridgeRestartReport(
+    val pluginId: String,
+    val restarted: Boolean,
+)

@@ -2,6 +2,7 @@ package io.github.motomeri.yuukabot.core.plugin
 
 import io.github.motomeri.yuukabot.api.event.BotEvent
 import io.github.motomeri.yuukabot.api.event.EventBus
+import io.github.motomeri.yuukabot.api.event.EventDeduplication
 import io.github.motomeri.yuukabot.api.event.EventListener
 import io.github.motomeri.yuukabot.api.event.Subscription
 import io.github.motomeri.yuukabot.core.event.EventBusImpl
@@ -41,6 +42,7 @@ internal class ScopedEventBus(
     override fun <T : BotEvent> subscribe(
         type: Class<T>,
         priority: Int,
+        deduplication: EventDeduplication,
         listener: EventListener<T>,
     ): Subscription {
         val gated = EventListener<T> { event ->
@@ -51,8 +53,8 @@ internal class ScopedEventBus(
                 release()
             }
         }
-        val local = localBus.subscribe(type, priority, gated)
-        val global = globalBus.subscribe(type, priority, gated)
+        val local = localBus.subscribe(type, priority, deduplication, gated)
+        val global = globalBus.subscribe(type, priority, deduplication, gated)
         val combined = object : Subscription {
             override fun close() {
                 local.close()

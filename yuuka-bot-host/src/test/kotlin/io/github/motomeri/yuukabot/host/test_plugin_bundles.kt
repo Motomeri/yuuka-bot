@@ -444,56 +444,16 @@ object TestPluginBundles {
         """
         package it.adapter;
         import io.github.motomeri.yuukabot.api.adapter.*;
-        import io.github.motomeri.yuukabot.api.bot.*;
-        import io.github.motomeri.yuukabot.api.data.NamespacedIdentifier;
-        import io.github.motomeri.yuukabot.api.message.*;
         import org.springframework.context.annotation.*;
-        import java.lang.reflect.*;
-        import java.util.*;
         @Configuration
         public class AdapterConfig {
             @Bean
-            public AdapterProvider testAdapterProvider() { return () -> createAdapter(); }
-            private static BotAdapter createAdapter() {
-                return (BotAdapter) Proxy.newProxyInstance(
-                    BotAdapter.class.getClassLoader(),
-                    new Class<?>[]{BotAdapter.class},
-                    (proxy, method, args) -> {
-                        String name = method.getName();
-                        if (method.getDeclaringClass() == Object.class) {
-                            if (name.equals("toString")) return "TestAdapterProxy";
-                            if (name.equals("hashCode")) return System.identityHashCode(proxy);
-                            if (name.equals("equals")) return proxy == args[0];
-                        }
-                        if (name.equals("getPlatform")) return "test";
-                        if (name.equals("getCapabilities")) {
-                            return new AdapterCapabilities(Collections.emptySet(), true, null, false);
-                        }
-                        if (name.startsWith("start")) {
-                            AdapterHost host = (AdapterHost) args[0];
-                            Object botId = new NamespacedIdentifier("test", "2001");
-                            for (Method candidate : AdapterHost.class.getMethods()) {
-                                if (candidate.getName().startsWith("registerBot")) {
-                                    candidate.invoke(host, botId, "Adapter IT Bot");
-                                    break;
-                                }
-                            }
-                            return null;
-                        }
-                        if (name.startsWith("checkSend")) {
-                            Class<?> allowed = Class.forName(
-                                "io.github.motomeri.yuukabot.api.bot.SendCheck${'$'}Allowed");
-                            return allowed.getField("INSTANCE").get(null);
-                        }
-                        if (name.startsWith("send")) {
-                            java.lang.reflect.Constructor<?> ctor =
-                                SendResult.Sent.class.getDeclaredConstructors()[0];
-                            ctor.setAccessible(true);
-                            return ctor.newInstance(new Object[]{null});
-                        }
-                        if (name.equals("close")) return null;
-                        return null;
-                    });
+            public PlatformAdapterProvider testAdapterProvider() {
+                return () -> new PlatformAdapter() {
+                    @Override public String getPlatform() { return "test"; }
+                    @Override public void start(AdapterRuntime runtime) { }
+                    @Override public void close() { }
+                };
             }
         }
         """.trimIndent()

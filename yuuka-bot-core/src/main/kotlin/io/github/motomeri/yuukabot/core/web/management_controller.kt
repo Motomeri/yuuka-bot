@@ -1,19 +1,30 @@
 package io.github.motomeri.yuukabot.core.web
 
+import io.github.motomeri.yuukabot.api.bot.BotCatalogEntry
+import io.github.motomeri.yuukabot.api.bot.BotId
+import io.github.motomeri.yuukabot.api.bot.BotView
+import io.github.motomeri.yuukabot.api.management.BotAuditView
+import io.github.motomeri.yuukabot.api.management.BridgeRestartReport
 import io.github.motomeri.yuukabot.api.management.ConfigReloadReport
+import io.github.motomeri.yuukabot.api.management.ForceResyncReport
+import io.github.motomeri.yuukabot.api.management.ForceResyncRequest
 import io.github.motomeri.yuukabot.api.management.HealthResponse
 import io.github.motomeri.yuukabot.api.management.PluginOperationReport
 import io.github.motomeri.yuukabot.api.management.PluginRescanReport
 import io.github.motomeri.yuukabot.api.management.PluginView
+import io.github.motomeri.yuukabot.core.bot.AdapterSupervisor
+import io.github.motomeri.yuukabot.core.bot.BotSystem
 import io.github.motomeri.yuukabot.core.plugin.HOST_VERSION
 import io.github.motomeri.yuukabot.core.plugin.PluginLifecycleCoordinator
 import io.github.motomeri.yuukabot.core.plugin.PluginOperationException
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication
+import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.PutMapping
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
@@ -38,6 +49,8 @@ import java.time.Instant
 internal class ManagementController(
     private val coordinator: PluginLifecycleCoordinator,
     private val shutdownService: HostShutdownService,
+    @Qualifier("botSystem") private val botSystem: BotSystem,
+    private val adapterSupervisor: AdapterSupervisor,
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val startedAt: Instant = clock.instant()
@@ -109,6 +122,67 @@ internal class ManagementController(
         return ResponseEntity.accepted().body(linkOf("status" to "accepted"))
     }
 
+    /** 当前 Bot 连接目录的一致只读快照. */
+    @GetMapping("/bots")
+    fun bots(): List<BotCatalogEntry> = botSystem.snapshot()
+
+    /** forceResyncBot 的宿主审计历史(只读). */
+    @GetMapping("/bots/audit")
+    fun botAudit(): List<BotAuditView> = botSystem.auditLog().map {
+        BotAuditView(
+            occurredAt = it.occurredAt,
+            action = it.action,
+            botId = it.botId.toString(),
+            reason = it.reason,
+            connectionId = it.connectionId?.value,
+            result = it.result,
+        )
+    }
+
+    /** 单个 Bot 的目录投影. */
+    @GetMapping("/bots/{botId}")
+    fun bot(@PathVariable botId: String): BotCatalogEntry {
+        val id = parseBotId(botId)
+        return botSystem.get(id) ?: throw PluginOperationException(
+            "BOT_NOT_FOUND",
+            "Bot '$botId' has no current connection",
+        )
+    }
+
+    /** 显式放弃逐条续传: 围栏旧连接并让下次快照以 RESYNC 重建状态. */
+    @PostMapping("/bots/{botId}/force-resync")
+    fun forceResync(
+        @PathVariable botId: String,
+        @RequestBody request: ForceResyncRequest,
+    ): ForceResyncReport {
+        val id = parseBotId(botId)
+        if (request.reason.isBlank()) {
+            throw PluginOperationException("INVALID_REQUEST", "reason must not be blank")
+        }
+        val accepted = botSystem.forceResyncBot(id, request.reason)
+        return ForceResyncReport(botId, accepted, request.reason)
+    }
+
+    /** 当前宿主物化读模型的只读管理诊断视图(不含消息历史). */
+    @GetMapping("/bots/{botId}/view")
+    fun botView(@PathVariable botId: String): BotView {
+        val id = parseBotId(botId)
+        return botSystem.view(id) ?: throw PluginOperationException(
+            "BOT_NOT_FOUND",
+            "Bot '$botId' has no retained host view",
+        )
+    }
+
+    /** 在保留读模型/水位的前提下重建某适配器插件的长期平台桥. */
+    @PostMapping("/adapters/{pluginId}/restart")
+    fun restartAdapter(@PathVariable pluginId: String): BridgeRestartReport =
+        BridgeRestartReport(pluginId, adapterSupervisor.restart(pluginId))
+
     private fun linkOf(vararg pairs: Pair<String, String>): Map<String, String> =
         linkedMapOf(*pairs)
+
+    private fun parseBotId(raw: String): BotId =
+        try { BotId.parse(raw) } catch (error: IllegalArgumentException) {
+            throw PluginOperationException("INVALID_REQUEST", "Invalid BotId: $raw")
+        }
 }

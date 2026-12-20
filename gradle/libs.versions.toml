@@ -3,6 +3,7 @@ kotlin = "2.4.21"
 springBoot = "4.2.0"
 jackson = "3.1.8"
 pf4j = "3.16.0"
+javaWebSocket = "1.6.0"
 
 [libraries]
 jackson-databind = { module = "tools.jackson.core:jackson-databind", version.ref = "jackson" }
@@ -22,6 +23,7 @@ slf4j-api = { module = "org.slf4j:slf4j-api" }
 pf4j = { module = "org.pf4j:pf4j", version.ref = "pf4j" }
 jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+java-websocket = { module = "org.java-websocket:Java-WebSocket", version.ref = "javaWebSocket" }
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
