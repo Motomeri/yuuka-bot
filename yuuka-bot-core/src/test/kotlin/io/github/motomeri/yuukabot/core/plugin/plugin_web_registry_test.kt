@@ -159,6 +159,26 @@ class PluginWebRegistryTest {
         async.get().complete()
     }
 
+    @Test
+    fun `解包启动异步后抛异常仍不得提前释放名额`() {
+        val registry = PluginWebRegistry()
+        registry.open("web-unwrap-throw", "/", emptyList(), javaClass.classLoader)
+        val async = AtomicReference<jakarta.servlet.AsyncContext>()
+        registry.routesFor("web-unwrap-throw").register(
+            RouterFunctions.route().GET("/escape") { serverRequest ->
+                val wrapper = serverRequest.servletRequest() as jakarta.servlet.http.HttpServletRequestWrapper
+                async.set((wrapper.request as jakarta.servlet.http.HttpServletRequest).startAsync())
+                throw IllegalStateException("after async")
+            }.build(),
+        )
+        val request = request("/plugin-web/web-unwrap-throw/escape")
+        val response = registry.compositeRouter().route(request).orElseThrow().handle(request)
+        assertEquals(500, response.statusCode().value())
+        assertTrue(async.get() != null)
+        assertFalse(registry.quiesce("web-unwrap-throw", Duration.ofMillis(100)))
+        async.get().complete()
+    }
+
     private fun request(path: String): ServerRequest {
         val servletRequest = MockHttpServletRequest("GET", path).apply {
             requestURI = path

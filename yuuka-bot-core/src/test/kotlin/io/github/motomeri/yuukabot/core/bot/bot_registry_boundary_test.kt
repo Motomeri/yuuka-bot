@@ -134,6 +134,10 @@ class BotRegistryBoundaryTest {
         connection.registerBot(TEST_BOT, "First")
         assertTrue(errorLatch.await(2, TimeUnit.SECONDS))
         assertTrue(captured.get() is AssertionError)
+        assertFalse(
+            registry.awaitEventDelivery(java.time.Duration.ofSeconds(1)),
+            "handler 正常返回也不得把已发生的 Error 报告为成功送达",
+        )
         val second = BotId.parse("test:1002")
         connection.registerBot(second, "Second")
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
