@@ -147,24 +147,7 @@ internal class PluginSchedulerImpl(
 
     override fun <T> submit(task: () -> T): Future<T> {
         val release = requireTicket()
-        val entered = AtomicBoolean(false)
-        val future = object : FutureTask<T>(Callable {
-            entered.set(true)
-            try {
-                task()
-            } finally {
-                release()
-            }
-        }) {
-            override fun done() {
-                if (!entered.get()) release()
-            }
-
-            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
-                if (entered.get() && !mayInterruptIfRunning) return false
-                return super.cancel(mayInterruptIfRunning)
-            }
-        }
+        val future = ScheduledFuture(task, release)
         try {
             executor.execute(future)
             return future
@@ -174,6 +157,115 @@ internal class PluginSchedulerImpl(
         } catch (error: Throwable) {
             release()
             throw error
+        }
+    }
+
+    /**
+     * 显式 NEW/RUNNING/终态取消状态机: cancel 与 run 只在短锁内转换状态, 不覆盖任务体.
+     * 新任务取消成功时立即释放; 已进入任务体只由其 finally 在实际退出后释放.
+     */
+    private class ScheduledFuture<T>(
+        private val task: () -> T,
+        private val release: () -> Unit,
+    ) : Future<T>, Runnable {
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val changed = lock.newCondition()
+        private var running = false
+        private var terminal = false
+        private var cancelled = false
+        private var runner: Thread? = null
+        private var result: T? = null
+        private var failure: Throwable? = null
+
+        override fun run() {
+            lock.lock()
+            try {
+                if (terminal || cancelled) return
+                running = true
+                runner = Thread.currentThread()
+            } finally {
+                lock.unlock()
+            }
+            try {
+                result = task()
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                lock.lock()
+                try {
+                    if (!terminal) {
+                        terminal = true
+                        release()
+                        changed.signalAll()
+                    }
+                } finally {
+                    lock.unlock()
+                }
+            }
+        }
+
+        override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+            lock.lock()
+            try {
+                if (terminal) return false
+                if (!running) {
+                    cancelled = true
+                    terminal = true
+                    release()
+                    changed.signalAll()
+                    return true
+                }
+                if (!mayInterruptIfRunning) return false
+                if (cancelled) return false
+                cancelled = true
+                runner?.interrupt()
+                return true
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        override fun isCancelled(): Boolean = lock.withLockValue { cancelled }
+        override fun isDone(): Boolean = lock.withLockValue { terminal }
+
+        override fun get(): T {
+            lock.lock()
+            try {
+                while (!terminal) changed.await()
+                return finish()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        override fun get(timeout: Long, unit: TimeUnit): T {
+            lock.lock()
+            try {
+                var nanos = unit.toNanos(timeout)
+                while (!terminal) {
+                    if (nanos <= 0) throw java.util.concurrent.TimeoutException()
+                    nanos = changed.awaitNanos(nanos)
+                }
+                return finish()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        private fun finish(): T {
+            if (cancelled) throw java.util.concurrent.CancellationException()
+            failure?.let { throw java.util.concurrent.ExecutionException(it) }
+            @Suppress("UNCHECKED_CAST")
+            return result as T
+        }
+
+        private inline fun <R> java.util.concurrent.locks.ReentrantLock.withLockValue(block: () -> R): R {
+            lock()
+            try {
+                return block()
+            } finally {
+                unlock()
+            }
         }
     }
 
@@ -211,7 +303,7 @@ internal class PluginSchedulerImpl(
                     try {
                         runReserved(item.task, isolate = true, release = item.release)
                     } catch (error: Throwable) {
-                        if (fatal == null) fatal = error else fatal.addSuppressed(error)
+                        if (fatal == null) fatal = error else if (error !== fatal) fatal.addSuppressed(error)
                     }
                     continue
                 }
@@ -220,7 +312,21 @@ internal class PluginSchedulerImpl(
                 break
             }
         } finally {
-            if (lane.markIdleForFailure()) {
+            val needsRestart = lane.markIdleForFailure()
+            if (needsRestart) {
+                var restart = false
+                serialLanes.compute(key) { _, existing ->
+                    if (existing === lane && lane.resumeIfIdle()) restart = true
+                    existing
+                }
+                if (restart) {
+                    try {
+                        executor.execute { drainSerialLane(key, lane) }
+                    } catch (_: Throwable) {
+                        lane.abortQueued()
+                    }
+                }
+            } else {
                 serialLanes.compute(key) { _, existing -> if (existing === lane && lane.isIdle()) null else existing }
             }
         }
@@ -251,7 +357,18 @@ internal class PluginSchedulerImpl(
             } else false
         }
 
-        fun markIdleForFailure(): Boolean = synchronized(lock) { false }
+        fun markIdleForFailure(): Boolean = synchronized(lock) {
+            val hadQueue = queue.isNotEmpty()
+            scheduled = false
+            hadQueue
+        }
+
+        fun resumeIfIdle(): Boolean = synchronized(lock) {
+            if (scheduled) false else {
+                scheduled = true
+                true
+            }
+        }
 
         fun isIdle(): Boolean = synchronized(lock) { !scheduled && queue.isEmpty() }
 

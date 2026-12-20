@@ -94,8 +94,22 @@ internal class PluginSpringBridge(
                 logger.info("Plugin started: id={}, version={}", runtime.pluginId, runtime.pluginVersion)
             } catch (error: Throwable) {
                 var rollbackFatal: VirtualMachineError? = null
-                runCatching { adapterSupervisor.stop(runtime.pluginId) }
-                    .onFailure { logger.error("Adapter rollback failed: id={}", runtime.pluginId, it) }
+                fun captureRollback(step: String, failure: Throwable?) {
+                    if (failure == null) return
+                    logger.error("Plugin rollback cleanup failed: id={}, step={}", runtime.pluginId, step, failure)
+                    val vm = failure.findVirtualMachineError() ?: return
+                    val existing = rollbackFatal
+                    if (existing == null) rollbackFatal = vm
+                    else if (existing !== vm) existing.addSuppressed(vm)
+                }
+                try {
+                    adapterSupervisor.stop(runtime.pluginId)
+                } catch (failure: Throwable) {
+                    captureRollback("adapter-stop", failure)
+                }
+                if (!adapterSupervisor.awaitEventDelivery(java.time.Duration.ofSeconds(5))) {
+                    logger.warn("Bot event delivery did not drain before rollback revoke: id={}", runtime.pluginId)
+                }
                 if (startHookInvoked) {
                     try {
                         plugin.invokeOnStopForHost()
@@ -104,15 +118,29 @@ internal class PluginSpringBridge(
                         rollbackFatal = rollbackError.findVirtualMachineError()
                     }
                 }
-                runCatching { extensions.revoke(runtime.pluginId) }
-                state.codecRegistrations.forEach { runCatching { it.close() } }
+                try {
+                    extensions.revoke(runtime.pluginId)
+                } catch (failure: Throwable) {
+                    captureRollback("extensions-revoke", failure)
+                }
+                state.codecRegistrations.forEach { registration ->
+                    try {
+                        registration.close()
+                    } catch (failure: Throwable) {
+                        captureRollback("codec-close", failure)
+                    }
+                }
                 state.codecRegistrations = emptyList()
                 activeContexts.remove(runtime.pluginId)
                 healthContributions.remove(runtime.pluginId)
                 state.context = null
                 val created = context
                 if (created != null) {
-                    runCatching { created.close() }
+                    try {
+                        created.close()
+                    } catch (failure: Throwable) {
+                        captureRollback("context-close", failure)
+                    }
                 }
                 logger.error(
                     "Plugin start transaction failed: id={}, reason={}",
@@ -145,20 +173,51 @@ internal class PluginSpringBridge(
             state.context = null
             activeContexts.remove(runtime.pluginId)
             healthContributions.remove(runtime.pluginId)
-            runCatching { adapterSupervisor.stop(runtime.pluginId) }
-                .onFailure { logger.error("Adapter stop failed: id={}", runtime.pluginId, it) }
-            // 先撤销宿主可追踪副作用, 再执行插件自有资源清理, 最后关闭子容器.
-            extensions.revoke(runtime.pluginId)
-            state.codecRegistrations.forEach { runCatching { it.close() } }
-            state.codecRegistrations = emptyList()
             var fatalError: VirtualMachineError? = null
+            fun captureStop(step: String, failure: Throwable?) {
+                if (failure == null) return
+                if (step == "on-stop") {
+                    logger.error("Plugin onStop hook failed: id={}", runtime.pluginId, failure)
+                } else {
+                    logger.error("Plugin stop cleanup failed: id={}, step={}", runtime.pluginId, step, failure)
+                }
+                val vm = failure.findVirtualMachineError() ?: return
+                val existing = fatalError
+                if (existing == null) fatalError = vm
+                else if (existing !== vm) existing.addSuppressed(vm)
+            }
+            try {
+                adapterSupervisor.stop(runtime.pluginId)
+            } catch (failure: Throwable) {
+                captureStop("adapter-stop", failure)
+            }
+            if (!adapterSupervisor.awaitEventDelivery(java.time.Duration.ofSeconds(5))) {
+                logger.warn("Bot event delivery did not drain before plugin revoke: id={}", runtime.pluginId)
+            }
+            // 先撤销宿主可追踪副作用, 再执行插件自有资源清理, 最后关闭子容器.
+            try {
+                extensions.revoke(runtime.pluginId)
+            } catch (failure: Throwable) {
+                captureStop("extensions-revoke", failure)
+            }
+            state.codecRegistrations.forEach { registration ->
+                try {
+                    registration.close()
+                } catch (failure: Throwable) {
+                    captureStop("codec-close", failure)
+                }
+            }
+            state.codecRegistrations = emptyList()
             try {
                 plugin.invokeOnStopForHost()
             } catch (error: Throwable) {
-                logger.error("Plugin onStop hook failed: id={}", runtime.pluginId, error)
-                fatalError = error.findVirtualMachineError()
+                captureStop("on-stop", error)
             } finally {
-                runCatching { context.close() }
+                try {
+                    context.close()
+                } catch (failure: Throwable) {
+                    captureStop("context-close", failure)
+                }
                 synchronized(this) { attached.remove(plugin) }
                 logger.info("Plugin stopped: id={}", runtime.pluginId)
             }

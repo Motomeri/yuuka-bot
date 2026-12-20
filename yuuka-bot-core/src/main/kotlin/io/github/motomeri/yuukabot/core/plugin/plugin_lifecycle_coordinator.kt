@@ -761,8 +761,14 @@ internal class PluginLifecycleCoordinator(
             configManager.deactivate(id)
             extensions.revoke(id)
             bridge.discardByPluginId(id)
-            runCatching { manager.unloadPluginOnly(id) }.onFailure { error ->
+            try {
+                manager.unloadPluginOnly(id)
+            } catch (error: Throwable) {
                 logger.warn("PF4J unload reported an error: id={}, reason={}", id, error.message)
+                error.findVirtualMachineError()?.let { vm ->
+                    if (fatalError == null) fatalError = vm
+                    else if (fatalError !== vm) fatalError.addSuppressed(vm)
+                }
             }
             record.runtimeLoaded = false
             record.state = PluginState.UNLOADED

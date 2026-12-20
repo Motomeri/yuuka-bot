@@ -470,14 +470,23 @@ internal class PluginConfigManager(
 
     /** 递归复制并冻结配置数据对象中的集合与数组, 避免共享可变状态. */
     internal object ConfigFreezer {
+        private val completedMemo = ThreadLocal.withInitial { IdentityHashMap<Any, Any>() }
+
         fun freeze(value: Any?): Any? {
             if (value == null) return null
+            completedMemo.get().clear()
             val visited = IdentityHashMap<Any, Any>()
-            return freezeValue(value, visited)
+            try {
+                return freezeValue(value, visited)
+            } finally {
+                completedMemo.get().clear()
+                completedMemo.remove()
+            }
         }
 
         private fun freezeValue(value: Any?, visited: IdentityHashMap<Any, Any>): Any? {
             if (value == null) return null
+            completedMemo.get()[value]?.let { return it }
             return when (value) {
                 is String, is Boolean, is Char, is Enum<*> -> value
                 is Byte, is Short, is Int, is Long, is Float, is Double -> value
@@ -674,6 +683,7 @@ internal class PluginConfigManager(
                     )
                 }
             }
+            completedMemo.get()[value] = frozen
             return frozen
         }
     }

@@ -133,8 +133,10 @@ internal class PluginWebRegistry {
                     val previous = Thread.currentThread().contextClassLoader
                     Thread.currentThread().contextClassLoader = deployment.classLoader
                     var asyncEscaped = false
+                    var originalRequest: HttpServletRequest? = null
                     try {
                         val original = nestedRequest.servletRequest()
+                        originalRequest = original
                         val noAsync = object : HttpServletRequestWrapper(original) {
                             override fun startAsync(): AsyncContext =
                                 throw IllegalStateException("Async plugin web routes are not supported")
@@ -193,7 +195,17 @@ internal class PluginWebRegistry {
                             )
                     } finally {
                         Thread.currentThread().contextClassLoader = previous
-                        if (!asyncEscaped) release()
+                        val escaped = asyncEscaped || originalRequest?.isAsyncStarted == true
+                        if (escaped) {
+                            if (!asyncEscaped) {
+                                logger.error(
+                                    "Plugin web async escaped on error path; ticket retained, pluginId={}, path={}",
+                                    deployment.pluginId, path,
+                                )
+                            }
+                        } else {
+                            release()
+                        }
                     }
                 }
             }

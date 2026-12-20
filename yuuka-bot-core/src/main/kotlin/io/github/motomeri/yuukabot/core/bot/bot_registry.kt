@@ -54,10 +54,13 @@ internal class BotRegistry(
     private val bindings = LinkedHashMap<BotId, BotBinding>()
     private val pluginLeases = LinkedHashMap<BotId, String>()
     private val activeConnections = LinkedHashSet<AdapterConnection>()
-    private val pendingEvents = ArrayDeque<BotEvent>()
+    private data class PendingBotEvent(val sequence: Long, val event: BotEvent)
+    private val pendingEvents = ArrayDeque<PendingBotEvent>()
+    private var nextEventSequence = 0L
+    private var completedEventSequence = 0L
+    private var failedEventSequence = 0L
     private val drainScheduled = AtomicBoolean(false)
     @Volatile private var drainActive = false
-    @Volatile private var deliveryFailure: Throwable? = null
     private val eventExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread.ofPlatform().daemon(true).name("yuuka-bot-event-drainer").unstarted(runnable)
     }
@@ -131,10 +134,7 @@ internal class BotRegistry(
         val outcome = synchronized(lock) {
             val result = registerLocked(connection, botId, displayName, capabilities)
             if (result is RegistrationOutcome.Accepted && result.becameOnline) {
-                pendingEvents.addLast(
-                    BotOnlineEvent(botId = botId, occurredAt = result.info.connectedAt),
-                )
-                scheduleDrain()
+                enqueueEventLocked(BotOnlineEvent(botId = botId, occurredAt = result.info.connectedAt))
             }
             result
         }
@@ -183,8 +183,7 @@ internal class BotRegistry(
     fun unregisterBot(connection: AdapterConnection, botId: BotId) {
         val result = synchronized(lock) {
             val outcome = unregisterLocked(connection, botId)
-            outcome.offlineEvent?.let(pendingEvents::addLast)
-            if (outcome.offlineEvent != null) scheduleDrain()
+            outcome.offlineEvent?.let(::enqueueEventLocked)
             outcome
         }
 
@@ -238,8 +237,7 @@ internal class BotRegistry(
                 }
                 iterator.remove()
             }
-            pendingEvents.addAll(offlineEvents)
-            if (offlineEvents.isNotEmpty()) scheduleDrain()
+            offlineEvents.forEach(::enqueueEventLocked)
         }
 
         offlineEvents.forEach { event ->
@@ -267,17 +265,28 @@ internal class BotRegistry(
                 drainScheduled.set(false)
                 try {
                     while (true) {
-                        val event = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
+                        val pending = synchronized(lock) { pendingEvents.removeFirstOrNull() } ?: break
+                        val event = pending.event
                         try {
                             eventBus.publish(event)
+                            synchronized(lock) {
+                                completedEventSequence = maxOf(completedEventSequence, pending.sequence)
+                            }
                         } catch (error: Exception) {
                             if (error is InterruptedException) Thread.currentThread().interrupt()
+                            synchronized(lock) {
+                                failedEventSequence = maxOf(failedEventSequence, pending.sequence)
+                                completedEventSequence = maxOf(completedEventSequence, pending.sequence)
+                            }
                             logger.error("Failed to publish Bot registry event: type={}", event.typeId, error)
                         } catch (error: Throwable) {
+                            synchronized(lock) {
+                                failedEventSequence = maxOf(failedEventSequence, pending.sequence)
+                                completedEventSequence = maxOf(completedEventSequence, pending.sequence)
+                            }
                             try {
                                 eventErrorHandler(error)
                             } catch (propagated: Throwable) {
-                                deliveryFailure = error
                                 throw propagated
                             }
                         }
@@ -285,7 +294,7 @@ internal class BotRegistry(
                 } finally {
                     val reschedule = synchronized(lock) {
                         drainActive = false
-                        deliveryFailure != null && pendingEvents.isNotEmpty()
+                        pendingEvents.isNotEmpty()
                     }
                     if (reschedule) scheduleDrain()
                 }
@@ -300,16 +309,22 @@ internal class BotRegistry(
     /** 测试/停机辅助: 等待此前入队的事件发布任务结束, 不等待未入队的后续事件. */
     internal fun awaitEventDelivery(timeout: java.time.Duration): Boolean {
         val deadline = System.nanoTime() + timeout.toNanos()
+        val target = synchronized(lock) { nextEventSequence }
         while (System.nanoTime() < deadline) {
-            if (deliveryFailure != null) return false
             val idle = synchronized(lock) { pendingEvents.isEmpty() && !drainActive }
-            if (idle) return deliveryFailure == null
+            if (idle) return synchronized(lock) { failedEventSequence == 0L || failedEventSequence < target }
             java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2))
         }
         return false
     }
 
-    /** Spring destroy: 有界等待已入队事件, 超时/失败记录告警后关闭 daemon executor. */
+    private fun enqueueEventLocked(event: BotEvent) {
+        val sequence = ++nextEventSequence
+        pendingEvents.addLast(PendingBotEvent(sequence, event))
+        scheduleDrain()
+    }
+
+    /** Spring destroy: 不受历史失败短路, 有界等待当前入队事件排空后关闭 daemon executor. */
     override fun close() {
         val drained = awaitEventDelivery(closeTimeout)
         if (!drained) {

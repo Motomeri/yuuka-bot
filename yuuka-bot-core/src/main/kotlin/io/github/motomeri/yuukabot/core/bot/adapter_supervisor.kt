@@ -121,6 +121,9 @@ internal class AdapterSupervisor(
     /** 超时后仍在后台退出的适配器 close 线程数量. */
     fun quarantinedCloseCount(): Int = quarantinedCloses.get()
 
+    /** 停止/回滚后、关闭插件事件 gate 前等待已入队的 Bot 上下线事件送达(有界). */
+    fun awaitEventDelivery(timeout: Duration): Boolean = botRegistry.awaitEventDelivery(timeout)
+
     /**
      * 在命名虚拟线程中调用适配器启动并施加有界等待; 超时中断并监督迟到退出.
      */
@@ -147,7 +150,13 @@ internal class AdapterSupervisor(
         } catch (error: InterruptedException) {
             interrupted = error
         }
-        if (!completed.await(0, TimeUnit.MILLISECONDS)) {
+        val completedAfterWait = try {
+            completed.await(0, TimeUnit.MILLISECONDS)
+        } catch (error: InterruptedException) {
+            if (interrupted == null) interrupted = error
+            completed.count == 0L
+        }
+        if (!completedAfterWait) {
             thread.interrupt()
             if (startCancellationGrace.toMillis() > 0) {
                 try {
